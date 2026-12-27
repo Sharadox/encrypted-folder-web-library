@@ -27,7 +27,8 @@ Node 26 or later, Postgres 18 (for `uuidv7()`), the account system's tables in t
 2. **Give each request a context** (`FolderContext`): the database with the schema first in its search path, the
    caller resolved from its cookies or Access token with account-web-library (`null` when there is none), a
    `readPublicKeys` that answers account-web-library's public keys, and the caller's Application Account for the
-   audit columns.
+   audit columns. A product whose server must read part of an item (Calendar's event times, for reminders) adds a
+   `readable` hook (see Readable parts below).
 3. **One line per route**, for every path of `FOLDER_API_PATH` but `public-key-read` (account-web-library's):
 
 ```ts
@@ -41,6 +42,53 @@ export const POST = async (request: Request) => answerFolderApi(request, await f
 4. **Rate limiting and request size are the site's**: put the routes behind protection-web-library's limits (per
    caller and per address) and a body limit that allows `CONTENT_MAXIMUM_LENGTH` (about 1.4 MB of text).
 5. **Empty the trash daily**: `await emptyTrash(database)` deletes items in the trash for 30 days.
+
+## Readable parts (not encrypted)
+
+Some products must read a little of an item on the server: Sharadox Calendar sends reminders, so it keeps each
+event's times readable (marked **Not Encrypted** in its interface, with the reason). The client sends them beside
+the ciphertext as `readable` (any JSON value, at most `READABLE_MAXIMUM_LENGTH`, 16 KiB of JSON in UTF-8) on
+`item-create` and `item-write`, and the product stores them in its own table through `FolderContext.readable`:
+
+```ts
+const context: FolderContext = {
+  // …database, identity, readPublicKeys, actor…
+  readable: {
+    check: (value) => isEventTime(value), // false: the whole change is refused as invalid (400)
+    write: async (transaction, itemId, value) => {
+      await transaction
+        .withTables<{ event_time: EventTimeTable }>()
+        .insertInto("event_time")
+        .values({ item_id: itemId, ...toColumns(value) })
+        .onConflict((conflict) => conflict.column("item_id").doUpdateSet(toColumns(value)))
+        .execute();
+    },
+    read: async (database, itemIds) => {
+      const rows = await database
+        .withTables<{ event_time: EventTimeTable }>()
+        .selectFrom("event_time")
+        .selectAll()
+        .where("item_id", "in", itemIds)
+        .execute();
+      return new Map(rows.map((row) => [row.item_id, fromColumns(row)]));
+    },
+  },
+};
+```
+
+- Both run inside the item's own transaction, after the permission checks: `check` before anything is written,
+  `write` after the item's rows. A refusal or a throw rolls the item back too, so an item never exists without its
+  readable part (two separate calls could half-fail).
+- `read(database, itemIds)` gives them back: `item-list` and `item-read` call it once per request (one page, one
+  item), after the permission checks, and each entry carries its value as `readable`, left out when the map has
+  nothing for it (or there is no hook). `readable-attach`'s `attachReadable(context, entries)` does it for a
+  product's own routes.
+- A body without `readable` never calls the hook (an `item-write` without it leaves the stored readable part as it
+  was); a body with `readable` on a context without the hook is refused as `invalid` (400). An unauthorized,
+  forbidden or missing-folder request never reaches the hook.
+- `item-move`, `item-delete`, `item-restore` and `trash-empty` don't call it: the product's table follows the item
+  by its foreign key (`item_id uuid references item (id) on delete cascade`), so a purged item takes its readable
+  part with it. Sharadox Credentials has no hook: everything of its items is encrypted.
 
 ## Identities
 
@@ -126,8 +174,8 @@ Each takes `(context: FolderContext, input)` and answers `FolderAnswer` (`{ stat
 | `folder-key-rotate`    | `rotateFolderKey`    | `POST /api/folder/key/rotate`    | `{ folderId, generation, metadata, wraps, items }`                   |
 | `item-list`            | `listItems`          | `GET /api/item/list`             | `?folder=&cursor=&limit=` (keyset, at most 100, `ITEM_PAGE_MAXIMUM`) |
 | `item-read`            | `readItem`           | `GET /api/item/read`             | `?item=`                                                             |
-| `item-create`          | `createItem`         | `POST /api/item/create`          | `{ id, folderId, generation, version }`                              |
-| `item-write`           | `writeItem`          | `POST /api/item/write`           | `{ itemId, generation, version }`                                    |
+| `item-create`          | `createItem`         | `POST /api/item/create`          | `{ id, folderId, generation, version, readable? }`                   |
+| `item-write`           | `writeItem`          | `POST /api/item/write`           | `{ itemId, generation, version, readable? }`                         |
 | `item-move`            | `moveItem`           | `POST /api/item/move`            | `{ itemId, folderId, generation, wrappedKey }`                       |
 | `item-delete`          | `deleteItem`         | `POST /api/item/delete`          | `{ itemId }`                                                         |
 | `item-restore`         | `restoreItem`        | `POST /api/item/restore`         | `{ itemId }`                                                         |
@@ -138,10 +186,15 @@ Each takes `(context: FolderContext, input)` and answers `FolderAnswer` (`{ stat
 - `folder-api-type/type`: the wire types (`FolderEntry`, `MemberEntry`, `ItemEntry`, `ItemPage`, `FolderApiBody`…).
   They are end-to-end-encryption-web-library's `folder-api/type`, re-exported, so server and client never drift.
 - `folder-context/type`: `FolderContext`, `FolderCaller`, `PublicKeyLookup`, `PublicKeyRecord`, `FolderAnswer`,
-  `FolderQuery`.
+  `FolderQuery`, `FolderReadableHook` (`check(readable)`, `write(transaction, itemId, readable)`,
+  `read(database, itemIds)`).
 - `folder-refusal`: `FolderRefusal` (a reason and its status); `folder-refusal/type`: `FolderRefusalReason`.
 - `folder-answer`: `answerFolder(work)`, how every handler answers.
-- `folder-body-shape`: `parseFolderBody(change, input)`, `parseFolderQuery(parameters)`.
+- `folder-body-shape`: `parseFolderBody(change, input)`, `parseFolderQuery(parameters)`, `READABLE_MAXIMUM_LENGTH`
+  (16 384 bytes).
+- `readable-prepare`: `prepareReadable(context, body)`: an item change's readable part as two steps (`check()`,
+  `write(transaction, itemId)`), for a product's own item routes.
+- `readable-attach`: `attachReadable(context, entries)`: the entries with their readable parts, one `read` for all.
 - `folder-store`: the queries the handlers share (`lockFolder`, `lockItem`, `readMembers`, `checkMember`,
   `checkWritable`, `readItemEntries`, `changeInTransaction`…), for a product that adds its own routes on folders.
 - `uuid-version-7-check`: `isUuidVersion7(value)`.

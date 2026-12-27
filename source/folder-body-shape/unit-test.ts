@@ -1,5 +1,9 @@
 import { expect, test } from "vitest";
-import { parseFolderBody, parseFolderQuery } from "@sharadox/encrypted-folder-web-library/folder-body-shape";
+import {
+  parseFolderBody,
+  parseFolderQuery,
+  READABLE_MAXIMUM_LENGTH,
+} from "@sharadox/encrypted-folder-web-library/folder-body-shape";
 import { FolderRefusal } from "@sharadox/encrypted-folder-web-library/folder-refusal";
 
 const ID = "0190a1b2-0000-7000-8000-000000000001";
@@ -44,4 +48,28 @@ test("takes the library's real formats: ciphertexts and wraps with their dotted 
 test("reads a query's text parameters, refusing a repeated one", () => {
   expect(parseFolderQuery(new URLSearchParams("folder=a&limit=2"))).toEqual({ folder: "a", limit: "2" });
   expect(() => parseFolderQuery(new URLSearchParams("folder=a&folder=b"))).toThrow("400 invalid");
+});
+
+test("an item's create and write keep an optional readable JSON value, null included, up to its serialized size", () => {
+  const version = {
+    wrappedKey: "key",
+    contentCiphertext: "content",
+    signature: "signature",
+    signingPublicKey: "signing",
+  };
+  const create = { id: ID, folderId: ID, generation: 1, version };
+  expect(READABLE_MAXIMUM_LENGTH).toBe(16_384);
+  expect(parseFolderBody("item-create", create)).toEqual(create);
+  expect("readable" in parseFolderBody("item-create", create)).toBe(false);
+  expect(parseFolderBody("item-create", { ...create, readable: { startsAt: "2027-01-04T10:00:00Z" } })).toEqual({
+    ...create,
+    readable: { startsAt: "2027-01-04T10:00:00Z" },
+  });
+  const write = { itemId: ID, generation: 1, version };
+  expect(parseFolderBody("item-write", { ...write, readable: null })).toEqual({ ...write, readable: null });
+  // Two quotes around the text: exactly the limit is taken, one byte more (here a two-byte letter) is refused.
+  const largest = "a".repeat(READABLE_MAXIMUM_LENGTH - 2);
+  expect(parseFolderBody("item-write", { ...write, readable: largest }).readable).toBe(largest);
+  expect(() => parseFolderBody("item-write", { ...write, readable: `${largest.slice(1)}é` })).toThrow("400 invalid");
+  expect(() => parseFolderBody("item-create", { ...create, readable: () => 1 })).toThrow("400 invalid");
 });

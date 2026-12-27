@@ -6,6 +6,7 @@ import type {
 import type { ItemPage } from "@sharadox/encrypted-folder-web-library/folder-api-type/type";
 import { answerFolder } from "@sharadox/encrypted-folder-web-library/folder-answer";
 import { FolderRefusal } from "@sharadox/encrypted-folder-web-library/folder-refusal";
+import { attachReadable } from "@sharadox/encrypted-folder-web-library/readable-attach";
 import {
   checkMember,
   findFolder,
@@ -26,7 +27,7 @@ export const ITEM_PAGE_MAXIMUM = 100;
  * `GET /api/item/list?folder=&cursor=&limit=`: a page of a folder's items (trash included), each with its newest
  * version, for a member who accepted. Keyset paging by item id (UUIDv7s, so about the order they were made):
  * `cursor` is the last id of the page before, `limit` from 1 to 100 (more is taken as 100), and `nextCursor` is null
- * on the last page.
+ * on the last page. With the context's `readable` hook, each item carries its readable part (one `read` per page).
  *
  * @example
  * const answer = await listItems(context, { folder: folderId, limit: "50" });
@@ -42,6 +43,6 @@ export function listItems(context: FolderContext, query: FolderQuery): Promise<F
     const size = Math.min(limit, ITEM_PAGE_MAXIMUM);
     const items = await readItemEntries(context.database, { folderId, after: query.cursor, limit: size + 1 });
     const page = items.slice(0, size);
-    return { items: page, nextCursor: items.length > size ? page.at(-1)!.id : null };
+    return { items: await attachReadable(context, page), nextCursor: items.length > size ? page.at(-1)!.id : null };
   });
 }
