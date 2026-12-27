@@ -45,9 +45,12 @@ async function folder(): Promise<{ folderId: string; accountId: string; memberId
   return { folderId, accountId, memberId };
 }
 
-test("names the migration table, the one migration, and refuses names that aren't plain", () => {
+test("names the migration table, the migrations, and refuses names that aren't plain", () => {
   expect(FOLDER_MIGRATION_TABLE).toBe("folder_migration");
-  expect(createFolderMigrations({ schema: "calendar" }).map(({ name }) => name)).toEqual(["0001-folder"]);
+  expect(createFolderMigrations({ schema: "calendar" }).map(({ name }) => name)).toEqual([
+    "0001-folder",
+    "0002-orphan-delete",
+  ]);
   expect(createFolderMigrations({ schema: "credentials" })[0]!.sql).toContain("set search_path = credentials");
   expect(() => createFolderMigrations({ schema: "calendar; drop" })).toThrow();
   expect(() => createFolderMigrations({ schema: "calendar", accountTable: "account.account; drop" })).toThrow();
@@ -213,4 +216,191 @@ test("an item's versions are numbered from 1, once each, and the audit columns n
     .where("id", "=", itemId)
     .executeTakeFirstOrThrow();
   expect(row).toEqual({ created_by: actor, last_updated_at: null });
+});
+
+test("an account deleted in a transaction that first touched its owner and member rows still commits (the reset)", async () => {
+  const actor = await memory.createActor();
+  const ownerId = await memory.createAccount();
+  const memberAccountId = await memory.createAccount();
+  const owned = fresh();
+  const shared = (await folder()).folderId;
+  const memberId = (await inTransaction(async (transaction) => {
+    await sql`select set_config('calendar.actor', ${actor}, true)`.execute(transaction);
+    await transaction
+      .insertInto("folder")
+      .values({ id: owned, metadata_ciphertext: "c", metadata_signature: "s", metadata_signing_public_key: "k" })
+      .execute();
+    await transaction.insertInto("folder_owner").values({ folder_id: owned, account_id: ownerId }).execute();
+    const { id } = await transaction
+      .insertInto("folder_member")
+      .values({ folder_id: shared })
+      .returning("id")
+      .executeTakeFirstOrThrow();
+    await transaction
+      .insertInto("folder_member_account")
+      .values({ folder_member_id: id, account_id: memberAccountId })
+      .execute();
+    return id;
+  })) as string;
+  // The account system's reset empties its tables in one transaction: the actor goes first (its rows' created_by
+  // set to null, an update of the owner and member rows), then the accounts.
+  await inTransaction(async (transaction) => {
+    await sql`delete from account.application_account where id = ${actor}`.execute(transaction);
+    await sql`delete from account.account where id in (${ownerId}, ${memberAccountId})`.execute(transaction);
+  });
+  expect(await memory.database.selectFrom("folder").select("id").where("id", "=", owned).execute()).toEqual([]);
+  expect(await memory.database.selectFrom("folder_member").select("id").where("id", "=", memberId).execute()).toEqual(
+    [],
+  );
+  expect(await memory.database.selectFrom("folder").select("id").where("id", "=", shared).execute()).toHaveLength(1);
+});
+
+test("a deleted owner's account takes its folders' keys, wraps, items, versions and members; a member's only its own", async () => {
+  const owned = await folder();
+  const memberAccountId = await memory.createAccount();
+  const ids = (await inTransaction(async (transaction) => {
+    const { id: keyId } = await transaction
+      .insertInto("folder_key")
+      .values({ folder_id: owned.folderId, generation: 1 })
+      .returning("id")
+      .executeTakeFirstOrThrow();
+    const { id: memberId } = await transaction
+      .insertInto("folder_member")
+      .values({ folder_id: owned.folderId })
+      .returning("id")
+      .executeTakeFirstOrThrow();
+    await transaction
+      .insertInto("folder_member_account")
+      .values({ folder_member_id: memberId, account_id: memberAccountId })
+      .execute();
+    await transaction.insertInto("folder_member_write").values({ folder_member_id: memberId }).execute();
+    const wrap = { folder_key_id: keyId, wrapped_key: "w", signature: "s", signing_public_key: "k" };
+    await transaction
+      .insertInto("folder_key_wrap")
+      .values([
+        { ...wrap, folder_member_id: owned.memberId },
+        { ...wrap, folder_member_id: memberId },
+      ])
+      .execute();
+    const itemId = fresh();
+    await transaction.insertInto("item").values({ id: itemId, folder_id: owned.folderId }).execute();
+    await transaction
+      .insertInto("item_version")
+      .values({
+        item_id: itemId,
+        folder_key_id: keyId,
+        number: 1,
+        wrapped_key: "w",
+        content_ciphertext: "c",
+        signature: "s",
+        signing_public_key: "k",
+      })
+      .execute();
+    await transaction.insertInto("item_deleted").values({ item_id: itemId }).execute();
+    return { keyId, memberId, itemId };
+  })) as { keyId: string; memberId: string; itemId: string };
+  const left = async () => {
+    const { rows } = await sql<Record<string, number>>`select
+      (select count(*)::integer from folder where id = ${owned.folderId}) as folder,
+      (select count(*)::integer from folder_owner where folder_id = ${owned.folderId}) as owner,
+      (select count(*)::integer from folder_key where folder_id = ${owned.folderId}) as key,
+      (select count(*)::integer from folder_member where folder_id = ${owned.folderId}) as member,
+      (select count(*)::integer from item where folder_id = ${owned.folderId}) as item,
+      (select count(*)::integer from folder_key_wrap where folder_key_id = ${ids.keyId}) as wrap,
+      (select count(*)::integer from item_version where item_id = ${ids.itemId}) as version,
+      (select count(*)::integer from item_deleted where item_id = ${ids.itemId}) as deleted,
+      (select count(*)::integer from folder_member_write where folder_member_id = ${ids.memberId}) as write`.execute(
+      memory.database,
+    );
+    return rows[0];
+  };
+  const all = { folder: 1, owner: 1, key: 1, member: 2, item: 1, wrap: 2, version: 1, deleted: 1, write: 1 };
+  expect(await left()).toEqual(all);
+  // The member's account goes: its membership, permissions and wrap go; the folder and everything else stays.
+  await memory.deleteAccount(memberAccountId);
+  expect(await left()).toEqual({ ...all, member: 1, wrap: 1, write: 0 });
+  // The owner's account goes: the folder goes, and everything under it.
+  await memory.deleteAccount(owned.accountId);
+  expect(await left()).toEqual({
+    folder: 0,
+    owner: 0,
+    key: 0,
+    member: 0,
+    item: 0,
+    wrap: 0,
+    version: 0,
+    deleted: 0,
+    write: 0,
+  });
+});
+
+test("an owner passes to another account inside one transaction, and the folder stays", async () => {
+  const { folderId } = await folder();
+  const nextOwner = await memory.createAccount();
+  await inTransaction(async (transaction) => {
+    await transaction.deleteFrom("folder_owner").where("folder_id", "=", folderId).execute();
+    await transaction.insertInto("folder_owner").values({ folder_id: folderId, account_id: nextOwner }).execute();
+  });
+  expect(
+    await memory.database.selectFrom("folder_owner").select("account_id").where("folder_id", "=", folderId).execute(),
+  ).toEqual([{ account_id: nextOwner }]);
+});
+
+test("a member switched from an Access to an account inside one transaction stays, even once the Access goes", async () => {
+  const { folderId } = await folder();
+  const accessId = await memory.createAccess();
+  const accountId = await memory.createAccount();
+  const memberId = (await inTransaction(async (transaction) => {
+    const { id } = await transaction
+      .insertInto("folder_member")
+      .values({ folder_id: folderId })
+      .returning("id")
+      .executeTakeFirstOrThrow();
+    await transaction
+      .insertInto("folder_member_access")
+      .values({ folder_member_id: id, access_id: accessId })
+      .execute();
+    return id;
+  })) as string;
+  await inTransaction(async (transaction) => {
+    await transaction.deleteFrom("folder_member_access").where("folder_member_id", "=", memberId).execute();
+    await transaction
+      .insertInto("folder_member_account")
+      .values({ folder_member_id: memberId, account_id: accountId })
+      .execute();
+  });
+  await memory.deleteAccess(accessId);
+  expect(
+    await memory.database
+      .selectFrom("folder_member_account")
+      .select("account_id")
+      .where("folder_member_id", "=", memberId)
+      .execute(),
+  ).toEqual([{ account_id: accountId }]);
+});
+
+test("an Access deleted in a transaction that first touched its member row still commits", async () => {
+  const actor = await memory.createActor();
+  const { folderId } = await folder();
+  const accessId = await memory.createAccess();
+  const memberId = (await inTransaction(async (transaction) => {
+    await sql`select set_config('calendar.actor', ${actor}, true)`.execute(transaction);
+    const { id } = await transaction
+      .insertInto("folder_member")
+      .values({ folder_id: folderId })
+      .returning("id")
+      .executeTakeFirstOrThrow();
+    await transaction
+      .insertInto("folder_member_access")
+      .values({ folder_member_id: id, access_id: accessId })
+      .execute();
+    return id;
+  })) as string;
+  await inTransaction(async (transaction) => {
+    await sql`delete from account.application_account where id = ${actor}`.execute(transaction);
+    await sql`delete from account.access where id = ${accessId}`.execute(transaction);
+  });
+  expect(await memory.database.selectFrom("folder_member").select("id").where("id", "=", memberId).execute()).toEqual(
+    [],
+  );
 });

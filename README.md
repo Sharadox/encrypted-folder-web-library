@@ -140,6 +140,13 @@ tables, the audit columns referencing `account.application_account`):
 | `item_version`                                     | `item_id`, `folder_key_id`, `number` (unique per item; the highest is current), `wrapped_key`, `content_ciphertext`, `signature`, `signing_public_key` |
 | `item_deleted`                                     | `item_id` (unique): presence, in the trash                                                                                                             |
 
+When an account or an Access is deleted (the account system deleting an account, or a test data reset), its folders
+go with it, and everything under them (keys, wraps, members, items, versions); its memberships in other folders go
+too, the folders staying. Migration `0002-orphan-delete` does it at once, in the statement that deleted the account
+or Access, so the commit's exactly-one checks find nothing without an owner or a type, even when the same transaction
+changed those rows first. An owner or a member's type deleted on purpose, its account still there, can still be
+switched inside one transaction (the checks wait for the commit).
+
 ## API
 
 Every module is imported by its path: `@sharadox/encrypted-folder-web-library/<module>`.
