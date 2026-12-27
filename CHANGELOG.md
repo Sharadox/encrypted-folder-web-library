@@ -2,6 +2,10 @@
 
 What changed in each version of `@sharadox/encrypted-folder-web-library`, newest first.
 
+## 0.2.0
+
+An optional readable hook (FolderContext.readable: check, write, read) lets a product keep part of an item NOT encrypted in its own table, written in the same transaction as item-create and item-write (a refusal or a failure rolls the item back) and given back by item-list and item-read as each entry's readable (one read per request). Bodies take readable up to READABLE_MAXIMUM_LENGTH (16 KiB); without the hook it is refused. Pins end-to-end-encryption-web-library 0.1.2-readable.10 for the readable wire types.
+
 ## 0.1.2
 
 The folder API's paths and wire types are now end-to-end-encryption-web-library's own, re-exported, instead of a copy.

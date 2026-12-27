@@ -30,6 +30,21 @@ const VERSION = z.object({
   signingPublicKey: KEY,
 });
 
+/**
+ * The largest readable part an item's create or write takes: its JSON, in UTF-8 bytes. 16 KiB holds an event's times,
+ * time zone, repetition and reminders many times over, and keeps the readable part from becoming a way to store
+ * plaintext by the back door.
+ *
+ * @example
+ * new TextEncoder().encode(JSON.stringify(readable)).length <= READABLE_MAXIMUM_LENGTH;
+ */
+export const READABLE_MAXIMUM_LENGTH = 16_384;
+
+const READABLE = z.unknown().refine((value) => {
+  const text = JSON.stringify(value) as string | undefined;
+  return text !== undefined && new TextEncoder().encode(text).length <= READABLE_MAXIMUM_LENGTH;
+});
+
 const SHAPE = {
   "folder-create": z.object({
     id: NEW_ID,
@@ -55,8 +70,14 @@ const SHAPE = {
     wraps: z.array(z.object({ memberId: ID, wrappedKey: KEY, signature: KEY })).max(10_000),
     items: z.array(z.object({ itemId: ID, wrappedKey: KEY })).max(100_000),
   }),
-  "item-create": z.object({ id: NEW_ID, folderId: ID, generation: GENERATION, version: VERSION }),
-  "item-write": z.object({ itemId: ID, generation: GENERATION, version: VERSION }),
+  "item-create": z.object({
+    id: NEW_ID,
+    folderId: ID,
+    generation: GENERATION,
+    version: VERSION,
+    readable: READABLE.optional(),
+  }),
+  "item-write": z.object({ itemId: ID, generation: GENERATION, version: VERSION, readable: READABLE.optional() }),
   "item-move": z.object({ itemId: ID, folderId: ID, generation: GENERATION, wrappedKey: KEY }),
   "item-delete": z.object({ itemId: ID }),
   "item-restore": z.object({ itemId: ID }),
@@ -64,7 +85,8 @@ const SHAPE = {
 
 /**
  * Checks a change's JSON body against its shape (ciphertexts, wraps and signatures as wire texts within their sizes,
- * UUIDv7 ids for what the client makes, whole positive generations) and answers it typed; anything else is refused
+ * UUIDv7 ids for what the client makes, whole positive generations, an item's optional readable part as JSON of at
+ * most `READABLE_MAXIMUM_LENGTH` bytes) and answers it typed; anything else is refused
  * as `invalid` (400) before anything is read.
  *
  * @example

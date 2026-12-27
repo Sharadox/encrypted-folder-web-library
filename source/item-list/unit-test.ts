@@ -1,13 +1,32 @@
 import { afterAll, beforeAll, expect, test } from "vitest";
 import { listItems } from "@sharadox/encrypted-folder-web-library/item-list";
 import { createTestFolderApi } from "@sharadox/encrypted-folder-web-library/test-folder-api";
-import type { TestFolderApi } from "@sharadox/encrypted-folder-web-library/test-folder-api/type";
+import type { TestFolderApi, TestFolderApiUser } from "@sharadox/encrypted-folder-web-library/test-folder-api/type";
+import type { FolderContext } from "@sharadox/encrypted-folder-web-library/folder-context/type";
 
 let api: TestFolderApi;
 beforeAll(async () => {
   api = await createTestFolderApi();
 });
 afterAll(() => api.close());
+
+/** A product hook whose readable parts are `known`, recording every `read` call's item ids. */
+const readingContext = (user: TestFolderApiUser | undefined, known: Map<string, unknown>) => {
+  const calls: string[][] = [];
+  const context: FolderContext = {
+    ...api.context(user),
+    readable: {
+      check: () => true,
+      write: async () => undefined,
+      read: async (database, itemIds) => {
+        expect(database).toBe(api.memory.database);
+        calls.push(itemIds);
+        return new Map(itemIds.filter((id) => known.has(id)).map((id) => [id, known.get(id)]));
+      },
+    },
+  };
+  return { context, calls };
+};
 
 test("reads every page of a long folder in the order the items were made, deleted ones included", async () => {
   const owner = await api.addAccount("owner");
@@ -64,4 +83,25 @@ test("lists only for members who accepted; a missing folder is not found", async
     status: 401,
     body: { error: "unauthorized" },
   });
+});
+
+test("one read of the product's readable parts per page, after the permission checks, left out where it has none", async () => {
+  const owner = await api.addAccount("readable-owner");
+  const stranger = await api.addAccount("readable-stranger");
+  const folderId = await api.createFolder(owner);
+  const ids = [await api.createItem(owner, folderId, "one"), await api.createItem(owner, folderId, "two")];
+  const times = { startsAt: "2027-01-04T10:00:00Z" };
+  const { context, calls } = readingContext(owner, new Map([[ids[0]!, times]]));
+  const answer = await listItems(context, { folder: folderId });
+  expect(answer).toMatchObject({ status: 200, body: { items: [{ id: ids[0], readable: times }, { id: ids[1] }] } });
+  expect("readable" in (answer.body as { items: object[] }).items[1]!).toBe(false);
+  expect(calls).toEqual([ids]);
+  const refused = readingContext(stranger, new Map());
+  expect((await listItems(refused.context, { folder: folderId })).status).toBe(403);
+  const empty = readingContext(owner, new Map());
+  expect(await listItems(empty.context, { folder: await api.createFolder(owner) })).toEqual({
+    status: 200,
+    body: { items: [], nextCursor: null },
+  });
+  expect([...refused.calls, ...empty.calls]).toEqual([]);
 });
