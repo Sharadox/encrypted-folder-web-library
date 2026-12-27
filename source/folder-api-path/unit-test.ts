@@ -23,3 +23,8 @@ test("names every path of the folder API, the same as end-to-end-encryption-web-
     "public-key-read": "/api/account/public-key/read",
   });
 });
+
+test("is end-to-end-encryption-web-library's own list, never a copy that could drift", async () => {
+  const { FOLDER_API_PATH: original } = await import("@sharadox/end-to-end-encryption-web-library/folder-api");
+  expect(FOLDER_API_PATH).toBe(original);
+});

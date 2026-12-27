@@ -134,10 +134,9 @@ Each takes `(context: FolderContext, input)` and answers `FolderAnswer` (`{ stat
 
 - `folder-api-answer`: `answerFolderApi(request, context)`: routes a Web `Request` to its handler and answers a
   `Response` (JSON, `cache-control: no-store`).
-- `folder-api-path`: `FOLDER_API_PATH`, every path of the API.
+- `folder-api-path`: `FOLDER_API_PATH`, every path of the API (end-to-end-encryption-web-library's own list).
 - `folder-api-type/type`: the wire types (`FolderEntry`, `MemberEntry`, `ItemEntry`, `ItemPage`, `FolderApiBody`…).
-  They mirror end-to-end-encryption-web-library's `folder-api/type` word for word and become an import of it once
-  that package is on npm.
+  They are end-to-end-encryption-web-library's `folder-api/type`, re-exported, so server and client never drift.
 - `folder-context/type`: `FolderContext`, `FolderCaller`, `PublicKeyLookup`, `PublicKeyRecord`, `FolderAnswer`,
   `FolderQuery`.
 - `folder-refusal`: `FolderRefusal` (a reason and its status); `folder-refusal/type`: `FolderRefusalReason`.
