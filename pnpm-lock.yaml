@@ -12,8 +12,8 @@ importers:
         specifier: ^0.8.1
         version: 0.8.1(@electric-sql/pglite@0.5.16)(eslint@9.39.5)
       '@sharadox/end-to-end-encryption-web-library':
-        specifier: 0.3.0-folder-default.16
-        version: 0.3.0-folder-default.16
+        specifier: 0.3.0-development.17
+        version: 0.3.0-development.17
       '@sharadox/web-library':
         specifier: ^0.12.1
         version: 0.12.1
@@ -540,8 +540,8 @@ packages:
       eslint:
         optional: true
 
-  '@sharadox/end-to-end-encryption-web-library@0.3.0-folder-default.16':
-    resolution: {integrity: sha512-PEdVQL5sQfFinCqPVi+XwwZKZGzYX8BQD9PgeeejQME6zWEqVQwRWZKQJ/2v5N4JAuXiGZUCJeJ3z4P/xfxnng==}
+  '@sharadox/end-to-end-encryption-web-library@0.3.0-development.17':
+    resolution: {integrity: sha512-6fB1COpi1ByEMtHqGFQk8KEarjZ+dX0xXBZP04zbOezkfBIAfSew/W9Rl7ecTCP/eBLKmlx6H03D47JOJ/uENw==}
     engines: {node: '>=26'}
     hasBin: true
 
@@ -2138,7 +2138,7 @@ snapshots:
       '@electric-sql/pglite': 0.5.16
       eslint: 9.39.5
 
-  '@sharadox/end-to-end-encryption-web-library@0.3.0-folder-default.16':
+  '@sharadox/end-to-end-encryption-web-library@0.3.0-development.17':
     dependencies:
       '@scure/bip39': 2.5.0
       '@sharadox/web-library': 0.12.1

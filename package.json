@@ -54,7 +54,7 @@
   },
   "dependencies": {
     "@sharadox/database-web-library": "^0.8.1",
-    "@sharadox/end-to-end-encryption-web-library": "0.3.0-folder-default.16",
+    "@sharadox/end-to-end-encryption-web-library": "0.3.0-development.17",
     "@sharadox/web-library": "^0.12.1",
     "kysely": "^0.28.21",
     "zod": "^4.6.7"
