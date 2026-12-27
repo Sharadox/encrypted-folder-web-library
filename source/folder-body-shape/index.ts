@@ -50,6 +50,7 @@ const SHAPE = {
     id: NEW_ID,
     metadata: METADATA,
     wraps: z.array(z.object({ ...IDENTITY, wrappedKey: KEY, signature: KEY })).max(1000),
+    default: z.boolean().optional(),
   }),
   "folder-rename": z.object({ folderId: ID, metadata: METADATA }),
   "folder-delete": z.object({ folderId: ID }),

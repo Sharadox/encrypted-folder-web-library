@@ -37,6 +37,7 @@ export const FOLDER_TABLES = [
   "item",
   "item_version",
   "item_deleted",
+  "folder_default",
 ] as const;
 
 /**
@@ -237,6 +238,40 @@ function orphanDeleteMigration(schema: string, accountTable: string, accessTable
 }
 
 /**
+ * The third migration: an account's default folder (the one a product opens first, Calendar's "Personal"), at most
+ * one per account, kept by the database so two tabs making it at once leave one. The row names its owner account
+ * itself, so the "one per account" rule is a plain unique index, and a foreign key to the folder's owner row keeps
+ * that copy right: it can only name the folder's owner, and goes when the owner row goes (the folder or the account
+ * deleted, or the folder passed to another owner by replacing its owner row). A folder passed by updating its owner
+ * row drops its default too, through a trigger before the update: the default was its old owner's, and the new owner
+ * may already have one of their own.
+ */
+function folderDefaultMigration(schema: string): string {
+  return `
+      alter table folder_owner add constraint folder_owner_folder_account_key unique (folder_id, account_id);
+
+      create table folder_default (
+        ${ID},
+        folder_id uuid not null unique references folder (id) on delete cascade,
+        account_id uuid not null unique,
+        constraint folder_default_owner_fkey foreign key (folder_id, account_id)
+          references folder_owner (folder_id, account_id) on delete cascade
+      );
+      select audit_columns('folder_default');
+
+      create function folder_default_owner_change_delete() returns trigger
+      language plpgsql set search_path = ${schema} as $$
+      begin
+        delete from folder_default where folder_id = old.folder_id and account_id = old.account_id;
+        return new;
+      end $$;
+      create trigger folder_default_owner_change_delete before update of folder_id, account_id on folder_owner
+        for each row when (old.folder_id is distinct from new.folder_id or old.account_id is distinct from new.account_id)
+        execute function folder_default_owner_change_delete();
+`;
+}
+
+/**
  * encrypted-folder-web-library's migrations, forward only, for `migrate` (or `migrateFolder`, which runs them in the
  * right schema): the folders' tables in `schema` (each product its own: `calendar`, `credentials`), owners and
  * account members referencing `accountTable` (`account.account`), Access members `accessTable` (`account.access`),
@@ -258,5 +293,6 @@ export function createFolderMigrations({
   return [
     { name: "0001-folder", sql: folderMigration(schema, accountTable, accessTable, actorTable) },
     { name: "0002-orphan-delete", sql: orphanDeleteMigration(schema, accountTable, accessTable) },
+    { name: "0003-folder-default", sql: folderDefaultMigration(schema) },
   ];
 }

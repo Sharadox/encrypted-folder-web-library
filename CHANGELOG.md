@@ -2,6 +2,10 @@
 
 What changed in each version of `@sharadox/encrypted-folder-web-library`, newest first.
 
+## 0.3.0
+
+One default folder per account: folder-create takes default: true (table folder_default, migration 0003-folder-default, one per account by a unique index, so two tabs at once leave one); a second is refused as 409 default-exists with nothing written; folder-list marks the caller's own default with default: true. Uses end-to-end-encryption-web-library 0.3.0's wire types.
+
 ## 0.2.1
 
 Deleting an account no longer fails, and leaves nothing behind: migration 0002-orphan-delete deletes, in the same statement, the folders the account owned (with their keys, wraps, members, items and versions) and its memberships in other folders, and does the same for a deleted Access's memberships. Before, a transaction that changed those rows first, like the account system's reset (which deletes actors before accounts), failed at commit with "folder has 0 type rows (exactly-one)". Owners and member types can still be switched inside one transaction.

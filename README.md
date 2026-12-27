@@ -108,6 +108,13 @@ const context: FolderContext = {
   sets and removes members, renames the folder and rotates its key. The **owner** (the account that made the folder,
   or the owner account of the Access that made it) has all four, can't be removed or changed, and alone deletes the
   folder.
+- **One default folder per account:** `folder-create` with `default: true` also makes the folder its owner account's
+  default (the one a product opens first, Calendar's "Personal"), in the same transaction. At most one per account,
+  kept by a unique index, never a read first, so two tabs making it at once leave one; the other is refused as
+  `default-exists` (409) and nothing of it is written. `folder-list` marks the caller's own default with
+  `default: true` (its owner account and that account's Accesses see it; other members see `false`), so a client
+  refused with `default-exists` finds the one there is. A deleted default folder makes room for a new one; a folder
+  passed to another owner drops its default (the old owner's, while the new one may have their own).
 - **Invitations:** a new member sees the folder (`invitation: true`) and accepts before reading.
 - **Removing a member** makes it former (kept, with its public keys, to check what it signed), deletes its wraps at
   once and starts a **rotation**: until the remover's client sends the next generation, with a wrap for every
@@ -118,7 +125,7 @@ const context: FolderContext = {
   taken one is a conflict.
 - **Answers:** 200 with JSON; refusals `{ "error": reason }`: `invalid` 400 (a body of the wrong shape, checked
   before anything else), `unauthorized` 401, `forbidden` 403, `not-found` 404 (an id that can't exist is simply not
-  found), `method-not-allowed` 405, `conflict` 409.
+  found), `method-not-allowed` 405, `conflict` 409, `default-exists` 409.
 
 ## Tables
 
@@ -139,6 +146,7 @@ tables, the audit columns referencing `account.application_account`):
 | `item`                                             | `folder_id`                                                                                                                                            |
 | `item_version`                                     | `item_id`, `folder_key_id`, `number` (unique per item; the highest is current), `wrapped_key`, `content_ciphertext`, `signature`, `signing_public_key` |
 | `item_deleted`                                     | `item_id` (unique): presence, in the trash                                                                                                             |
+| `folder_default`                                   | `folder_id` (unique), `account_id` (unique): presence, the owner account's default folder, at most one per account                                     |
 
 When an account or an Access is deleted (the account system deleting an account, or a test data reset), its folders
 go with it, and everything under them (keys, wraps, members, items, versions); its memberships in other folders go
@@ -146,6 +154,12 @@ too, the folders staying. Migration `0002-orphan-delete` does it at once, in the
 or Access, so the commit's exactly-one checks find nothing without an owner or a type, even when the same transaction
 changed those rows first. An owner or a member's type deleted on purpose, its account still there, can still be
 switched inside one transaction (the checks wait for the commit).
+
+Migration `0003-folder-default` adds `folder_default`. It names the owner account itself, so "one per account" is a
+plain unique index on `account_id`, and a foreign key `(folder_id, account_id)` to `folder_owner` (made unique on that
+pair) keeps the copy right: it can only name the folder's owner, and goes with the owner row (the folder deleted, the
+owner's account deleted, or the owner row replaced to pass the folder on). A trigger before an update of the owner
+row that changes it drops the default too.
 
 ## API
 
@@ -170,7 +184,7 @@ Each takes `(context: FolderContext, input)` and answers `FolderAnswer` (`{ stat
 | Module                 | Function             | Route                            | Input                                                                |
 | ---------------------- | -------------------- | -------------------------------- | -------------------------------------------------------------------- |
 | `folder-list`          | `listFolders`        | `GET /api/folder/list`           | none                                                                 |
-| `folder-create`        | `createFolder`       | `POST /api/folder/create`        | `{ id, metadata, wraps }`                                            |
+| `folder-create`        | `createFolder`       | `POST /api/folder/create`        | `{ id, metadata, wraps, default? }`                                  |
 | `folder-rename`        | `renameFolder`       | `POST /api/folder/rename`        | `{ folderId, metadata }`                                             |
 | `folder-delete`        | `deleteFolder`       | `POST /api/folder/delete`        | `{ folderId }`                                                       |
 | `folder-member-list`   | `listFolderMembers`  | `GET /api/folder/member/list`    | `?folder=`                                                           |

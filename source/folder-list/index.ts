@@ -6,7 +6,7 @@ import { callerId, requireCaller } from "@sharadox/encrypted-folder-web-library/
 /**
  * `GET /api/folder/list`: every folder the caller belongs to (invitations included, so they can be accepted), each
  * with its current generation, its sealed metadata, the caller's permissions, ownership, whether a rotation is
- * pending, and the caller's own signed wrap of the current key with the signer's signing key.
+ * pending, whether it is the caller's own default folder (its owner account's, for the account and its Accesses), and the caller's own signed wrap of the current key with the signer's signing key.
  *
  * @example
  * const answer = await listFolders(context); // { status: 200, body: { folders: [...] } }
@@ -29,6 +29,9 @@ export function listFolders(context: FolderContext): Promise<FolderAnswer<{ fold
       .leftJoin("folder_member_share as share_permission", "share_permission.folder_member_id", "m.id")
       .leftJoin("folder_member_invitation as invitation", "invitation.folder_member_id", "m.id")
       .leftJoin("folder_key_rotation as rotation", "rotation.folder_id", "f.id")
+      .leftJoin("folder_default as default_folder", (join) =>
+        join.onRef("default_folder.folder_id", "=", "f.id").on("default_folder.account_id", "=", caller.ownerAccountId),
+      )
       .where("former.id", "is", null)
       .where("k.generation", "=", (expression) =>
         expression
@@ -51,6 +54,7 @@ export function listFolders(context: FolderContext): Promise<FolderAnswer<{ fold
         "share_permission.id as share_id",
         "invitation.id as invitation_id",
         "rotation.id as rotation_id",
+        "default_folder.id as default_id",
       ])
       .orderBy("f.id");
     query =
@@ -71,6 +75,7 @@ export function listFolders(context: FolderContext): Promise<FolderAnswer<{ fold
         owner: caller.kind === "account" && row.owner_account_id === id,
         rotation: row.rotation_id !== null,
         invitation: row.invitation_id !== null,
+        default: row.default_id !== null,
         wrap: { wrappedKey: row.wrapped_key, signature: row.signature, signingPublicKey: row.signing_public_key },
       })),
     };

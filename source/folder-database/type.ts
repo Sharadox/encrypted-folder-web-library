@@ -20,6 +20,8 @@ export interface FolderDatabase {
     metadata_signing_public_key: string;
   };
   folder_owner: Link<"folder_id"> & { account_id: string };
+  /** An account's default folder: at most one per account, of a folder it owns. */
+  folder_default: Link<"folder_id"> & { account_id: string };
   folder_key: Audit & { id: Generated<string>; folder_id: string; generation: number };
   folder_key_rotation: Link<"folder_id">;
   folder_member: Link<"folder_id">;
