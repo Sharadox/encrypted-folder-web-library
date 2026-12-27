@@ -1,0 +1,298 @@
+import { auditMigration } from "@sharadox/database-web-library/audit-migration";
+import { typeCountMigration } from "@sharadox/database-web-library/type-count-migration";
+import { createTypeTable } from "@sharadox/database-web-library/type-table-create";
+import { createTypeCheck } from "@sharadox/database-web-library/type-check-create";
+import { checkIdentifier } from "@sharadox/database-web-library/identifier";
+import type { Migration } from "@sharadox/database-web-library/migration/type";
+import type { FolderMigrationOptions } from "@sharadox/encrypted-folder-web-library/folder-migration/type";
+
+/**
+ * The table that records which folder migrations a schema has applied, in that schema.
+ *
+ * @example
+ * await migrate(database, createFolderMigrations({ schema: "calendar" }), { table: FOLDER_MIGRATION_TABLE });
+ */
+export const FOLDER_MIGRATION_TABLE = "folder_migration";
+
+/**
+ * Every table the folder migrations make (besides the migration records), for backups and checks.
+ *
+ * @example
+ * FOLDER_TABLES.includes("item_version"); // true
+ */
+export const FOLDER_TABLES = [
+  "folder",
+  "folder_owner",
+  "folder_key",
+  "folder_key_rotation",
+  "folder_member",
+  "folder_member_account",
+  "folder_member_access",
+  "folder_member_write",
+  "folder_member_delete",
+  "folder_member_share",
+  "folder_member_invitation",
+  "folder_member_former",
+  "folder_key_wrap",
+  "item",
+  "item_version",
+  "item_deleted",
+  "folder_default",
+] as const;
+
+/**
+ * The longest text of a key, a wrap or a signature the server takes.
+ *
+ * @example
+ * signature.length <= KEY_MAXIMUM_LENGTH;
+ */
+export const KEY_MAXIMUM_LENGTH = 1024;
+/**
+ * The longest text of a folder's encrypted metadata the server takes.
+ *
+ * @example
+ * metadata.ciphertext.length <= METADATA_MAXIMUM_LENGTH;
+ */
+export const METADATA_MAXIMUM_LENGTH = 65_536;
+/**
+ * The longest text of an item's encrypted content the server takes (about 1 MiB of bytes): a site's request size
+ * limit should allow it.
+ *
+ * @example
+ * version.contentCiphertext.length <= CONTENT_MAXIMUM_LENGTH;
+ */
+export const CONTENT_MAXIMUM_LENGTH = 1_400_000;
+
+/** An id column, the same in every table: a UUIDv7 (made by the client for folders and items). */
+const ID = "id uuid primary key default uuidv7() check (uuid_extract_version(id) = 7)";
+
+/** A text the server only stores: base64url parts joined by dots (a key, a wrap, a signature or a ciphertext). */
+const encoded = (column: string, maximum = KEY_MAXIMUM_LENGTH) =>
+  `${column} text not null check (${column} ~ '^[A-Za-z0-9_.-]+$' and char_length(${column}) <= ${maximum})`;
+
+/** The first migration: every table, check and function of the folders. */
+function folderMigration(schema: string, accountTable: string, accessTable: string, actorTable: string): string {
+  return `
+      create schema if not exists ${schema};
+      ${auditMigration({ schema, actorTable })}
+      ${typeCountMigration(schema)}
+
+      -- A calendar or a vault: its name, color and description are end-to-end encrypted and signed.
+      create table folder (
+        ${ID},
+        ${encoded("metadata_ciphertext", METADATA_MAXIMUM_LENGTH)},
+        ${encoded("metadata_signature")},
+        ${encoded("metadata_signing_public_key")}
+      );
+      select audit_columns('folder');
+
+      -- The account that owns it: exactly one, checked at commit (so ownership can pass in one transaction); when the
+      -- owner's account goes, so does the folder.
+      create table folder_owner (
+        ${ID},
+        folder_id uuid not null unique references folder (id) on delete cascade,
+        account_id uuid not null references ${accountTable} (id) on delete cascade
+      );
+      create index folder_owner_account on folder_owner (account_id);
+      select audit_columns('folder_owner');
+      ${createTypeCheck("folder", ["folder_owner"], "exactly-one", { name: "folder_owner_count" })}
+
+      -- The folder key's generations: 1 when made, one more after each member's removal. The newest is current.
+      create table folder_key (
+        ${ID},
+        folder_id uuid not null references folder (id) on delete cascade,
+        generation integer not null check (generation >= 1),
+        constraint folder_key_generation_key unique (folder_id, generation)
+      );
+      select audit_columns('folder_key');
+
+      -- A member was removed and the next generation isn't in place yet: writes are refused meanwhile.
+      ${createTypeTable("folder_key_rotation", "folder")}
+
+      -- Who belongs to a folder: exactly one of an account or an artificial-intelligence Access.
+      create table folder_member (${ID}, folder_id uuid not null references folder (id) on delete cascade);
+      create index folder_member_folder on folder_member (folder_id);
+      select audit_columns('folder_member');
+      create table folder_member_account (
+        ${ID},
+        folder_member_id uuid not null unique references folder_member (id) on delete cascade,
+        account_id uuid not null references ${accountTable} (id) on delete cascade
+      );
+      create index folder_member_account_account on folder_member_account (account_id);
+      select audit_columns('folder_member_account');
+      create table folder_member_access (
+        ${ID},
+        folder_member_id uuid not null unique references folder_member (id) on delete cascade,
+        access_id uuid not null references ${accessTable} (id) on delete cascade
+      );
+      create index folder_member_access_access on folder_member_access (access_id);
+      select audit_columns('folder_member_access');
+      ${createTypeCheck("folder_member", ["folder_member_account", "folder_member_access"], "exactly-one")}
+
+      -- What a member may do besides reading (a row means yes), whether it hasn't accepted yet, and whether it was
+      -- removed (kept while items it signed remain, to check their signatures).
+      ${createTypeTable("folder_member_write", "folder_member")}
+      ${createTypeTable("folder_member_delete", "folder_member")}
+      ${createTypeTable("folder_member_share", "folder_member")}
+      ${createTypeTable("folder_member_invitation", "folder_member")}
+      ${createTypeTable("folder_member_former", "folder_member")}
+
+      -- A generation's key, wrapped to one member's public key and signed by whoever wrapped it.
+      create table folder_key_wrap (
+        ${ID},
+        folder_key_id uuid not null references folder_key (id) on delete cascade,
+        folder_member_id uuid not null references folder_member (id) on delete cascade,
+        ${encoded("wrapped_key")},
+        ${encoded("signature")},
+        ${encoded("signing_public_key")},
+        constraint folder_key_wrap_member_key unique (folder_key_id, folder_member_id)
+      );
+      create index folder_key_wrap_member on folder_key_wrap (folder_member_id);
+      select audit_columns('folder_key_wrap');
+
+      -- An event or a credential: its versions hold the ciphertext; the highest number is current.
+      create table item (${ID}, folder_id uuid not null references folder (id) on delete cascade);
+      create index item_folder on item (folder_id, id);
+      select audit_columns('item');
+      create table item_version (
+        ${ID},
+        item_id uuid not null references item (id) on delete cascade,
+        folder_key_id uuid not null references folder_key (id) on delete cascade,
+        number integer not null check (number >= 1),
+        ${encoded("wrapped_key")},
+        ${encoded("content_ciphertext", CONTENT_MAXIMUM_LENGTH)},
+        ${encoded("signature")},
+        ${encoded("signing_public_key")},
+        constraint item_version_number_key unique (item_id, number)
+      );
+      create index item_version_folder_key on item_version (folder_key_id);
+      select audit_columns('item_version');
+
+      -- In the trash (emptied after 30 days).
+      ${createTypeTable("item_deleted", "item")}
+
+      -- A member whose account or Access went (its type row cascaded) goes too, and a folder whose owner's account
+      -- went goes with it: at commit, so a type or an owner can still be switched inside one transaction. The names
+      -- sort before the count checks', which then find nothing left to count.
+      create function folder_member_without_type_delete() returns trigger
+      language plpgsql set search_path = ${schema} as $$
+      begin
+        delete from folder_member where id = old.folder_member_id
+          and not exists (select 1 from folder_member_account where folder_member_id = old.folder_member_id)
+          and not exists (select 1 from folder_member_access where folder_member_id = old.folder_member_id);
+        return null;
+      end $$;
+      create constraint trigger folder_member_account_delete after delete on folder_member_account
+        deferrable initially deferred for each row execute function folder_member_without_type_delete();
+      create constraint trigger folder_member_access_delete after delete on folder_member_access
+        deferrable initially deferred for each row execute function folder_member_without_type_delete();
+      create function folder_without_owner_delete() returns trigger
+      language plpgsql set search_path = ${schema} as $$
+      begin
+        delete from folder where id = old.folder_id
+          and not exists (select 1 from folder_owner where folder_id = old.folder_id);
+        return null;
+      end $$;
+      create constraint trigger folder_owner_delete after delete on folder_owner
+        deferrable initially deferred for each row execute function folder_without_owner_delete();
+`;
+}
+
+/**
+ * The second migration: a folder whose owner's account went, and a member whose account or Access went, go at once,
+ * in the statement that deleted the account or Access, not at commit. The checks at commit run in the order their
+ * rows changed: when the same transaction touched an owner or member row first (the account system's reset deletes
+ * the actors before the accounts, which sets the rows' `created_by` to null), that row's check ran before the
+ * deletion at commit and found the folder without an owner. A row deleted on purpose, its account still there (an
+ * owner or a type switched inside one transaction), is left to the checks at commit as before.
+ */
+function orphanDeleteMigration(schema: string, accountTable: string, accessTable: string): string {
+  const member = (type: "account" | "access", table: string) => `
+      create function folder_member_${type}_orphan_delete() returns trigger
+      language plpgsql set search_path = ${schema} as $$
+      begin
+        if not exists (select 1 from ${table} where id = old.${type}_id) then
+          delete from folder_member where id = old.folder_member_id
+            and not exists (select 1 from folder_member_account where folder_member_id = old.folder_member_id)
+            and not exists (select 1 from folder_member_access where folder_member_id = old.folder_member_id);
+        end if;
+        return null;
+      end $$;
+      create trigger folder_member_${type}_orphan_delete after delete on folder_member_${type}
+        for each row execute function folder_member_${type}_orphan_delete();`;
+  return `
+      ${member("account", accountTable)}
+      ${member("access", accessTable)}
+      create function folder_orphan_delete() returns trigger
+      language plpgsql set search_path = ${schema} as $$
+      begin
+        if not exists (select 1 from ${accountTable} where id = old.account_id) then
+          delete from folder where id = old.folder_id
+            and not exists (select 1 from folder_owner where folder_id = old.folder_id);
+        end if;
+        return null;
+      end $$;
+      create trigger folder_owner_orphan_delete after delete on folder_owner
+        for each row execute function folder_orphan_delete();
+`;
+}
+
+/**
+ * The third migration: an account's default folder (the one a product opens first, Calendar's "Personal"), at most
+ * one per account, kept by the database so two tabs making it at once leave one. The row names its owner account
+ * itself, so the "one per account" rule is a plain unique index, and a foreign key to the folder's owner row keeps
+ * that copy right: it can only name the folder's owner, and goes when the owner row goes (the folder or the account
+ * deleted, or the folder passed to another owner by replacing its owner row). A folder passed by updating its owner
+ * row drops its default too, through a trigger before the update: the default was its old owner's, and the new owner
+ * may already have one of their own.
+ */
+function folderDefaultMigration(schema: string): string {
+  return `
+      alter table folder_owner add constraint folder_owner_folder_account_key unique (folder_id, account_id);
+
+      create table folder_default (
+        ${ID},
+        folder_id uuid not null unique references folder (id) on delete cascade,
+        account_id uuid not null unique,
+        constraint folder_default_owner_fkey foreign key (folder_id, account_id)
+          references folder_owner (folder_id, account_id) on delete cascade
+      );
+      select audit_columns('folder_default');
+
+      create function folder_default_owner_change_delete() returns trigger
+      language plpgsql set search_path = ${schema} as $$
+      begin
+        delete from folder_default where folder_id = old.folder_id and account_id = old.account_id;
+        return new;
+      end $$;
+      create trigger folder_default_owner_change_delete before update of folder_id, account_id on folder_owner
+        for each row when (old.folder_id is distinct from new.folder_id or old.account_id is distinct from new.account_id)
+        execute function folder_default_owner_change_delete();
+`;
+}
+
+/**
+ * encrypted-folder-web-library's migrations, forward only, for `migrate` (or `migrateFolder`, which runs them in the
+ * right schema): the folders' tables in `schema` (each product its own: `calendar`, `credentials`), owners and
+ * account members referencing `accountTable` (`account.account`), Access members `accessTable` (`account.access`),
+ * and the audit columns `actorTable` (`account.application_account`), with the actor setting `<schema>.actor`. The
+ * same options must be given every time, or the migrations read as changed.
+ *
+ * @example
+ * await migrate(database, createFolderMigrations({ schema: "calendar" }), { table: FOLDER_MIGRATION_TABLE });
+ */
+export function createFolderMigrations({
+  schema,
+  accountTable = "account.account",
+  accessTable = "account.access",
+  actorTable = "account.application_account",
+}: FolderMigrationOptions): Migration[] {
+  checkIdentifier(schema, "schema");
+  checkIdentifier(accountTable, "table", { qualified: true });
+  checkIdentifier(accessTable, "table", { qualified: true });
+  return [
+    { name: "0001-folder", sql: folderMigration(schema, accountTable, accessTable, actorTable) },
+    { name: "0002-orphan-delete", sql: orphanDeleteMigration(schema, accountTable, accessTable) },
+    { name: "0003-folder-default", sql: folderDefaultMigration(schema) },
+  ];
+}

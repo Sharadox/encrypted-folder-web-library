@@ -2,6 +2,26 @@
 
 What changed in each version of `@sharadox/encrypted-folder-web-library`, newest first.
 
+## 0.3.0
+
+One default folder per account: folder-create takes default: true (table folder_default, migration 0003-folder-default, one per account by a unique index, so two tabs at once leave one); a second is refused as 409 default-exists with nothing written; folder-list marks the caller's own default with default: true. Uses end-to-end-encryption-web-library 0.3.0's wire types.
+
+## 0.2.1
+
+Deleting an account no longer fails, and leaves nothing behind: migration 0002-orphan-delete deletes, in the same statement, the folders the account owned (with their keys, wraps, members, items and versions) and its memberships in other folders, and does the same for a deleted Access's memberships. Before, a transaction that changed those rows first, like the account system's reset (which deletes actors before accounts), failed at commit with "folder has 0 type rows (exactly-one)". Owners and member types can still be switched inside one transaction.
+
+## 0.2.0
+
+An optional readable hook (FolderContext.readable: check, write, read) lets a product keep part of an item NOT encrypted in its own table, written in the same transaction as item-create and item-write (a refusal or a failure rolls the item back) and given back by item-list and item-read as each entry's readable (one read per request). Bodies take readable up to READABLE_MAXIMUM_LENGTH (16 KiB); without the hook it is refused. Pins end-to-end-encryption-web-library 0.1.2-readable.10 for the readable wire types.
+
+## 0.1.2
+
+The folder API's paths and wire types are now end-to-end-encryption-web-library's own, re-exported, instead of a copy.
+
+## 0.1.1
+
+Encrypted folders on Postgres: the folder, member, key-wrap and item tables as migrations for any schema (calendar, credentials), and one handler per route of the folder API with the reference server's permission rules (owner, write, delete, share, invitations, former members, key rotation covering every member and item, generation checks), plus answerFolderApi for one-line Next.js routes, a daily trash job and test helpers.
+
 ## 0.1.0
 
 Started from the Sharadox library template: the scaffold, its license and the branch flow.
