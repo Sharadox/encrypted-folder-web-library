@@ -20,7 +20,9 @@ const ALL = { write: true, delete: true, share: true };
  * the folder key's first generation wrapped to each member (the caller among them; an agent's Access wraps to its
  * owner account too). Every member gets every permission; the caller's account (an Access's owner account) owns
  * it. Refused as a conflict when the id is taken, the caller has no wrap or someone has two; `not-found` when a
- * member has no public keys.
+ * member has no public keys. With `default: true` the folder also becomes its owner account's default folder, in the
+ * same transaction: at most one per account, kept by the database's unique index (never a read first), so two made at
+ * once leave one; another is refused as `default-exists` (409) and nothing is written.
  *
  * @example
  * await createFolder(context, { id, metadata, wraps: [{ kind: "account", identifier: "ana", wrappedKey, signature }] });
@@ -28,7 +30,7 @@ const ALL = { write: true, delete: true, share: true };
 export function createFolder(context: FolderContext, input: unknown): Promise<FolderAnswer<{ id: string }>> {
   return answerFolder(async () => {
     const caller = requireCaller(context);
-    const { id, metadata, wraps } = parseFolderBody("folder-create", input);
+    const { id, metadata, wraps, default: isDefault } = parseFolderBody("folder-create", input);
     const names = wraps.map((wrap) => `${wrap.kind}:${wrap.identifier}`);
     if (!names.includes(`${caller.kind}:${caller.identifier}`) || new Set(names).size !== names.length)
       throw new FolderRefusal("conflict");
@@ -52,6 +54,19 @@ export function createFolder(context: FolderContext, input: unknown): Promise<Fo
         })
         .execute();
       await database.insertInto("folder_owner").values({ folder_id: id, account_id: caller.ownerAccountId }).execute();
+      if (isDefault) {
+        const made = await database
+          .insertInto("folder_default")
+          .values({ folder_id: id, account_id: caller.ownerAccountId })
+          .onConflict((conflict) => conflict.column("account_id").doNothing())
+          .returning("id")
+          .executeTakeFirst();
+        if (!made) {
+          // Undone here too, for a site that runs the handler inside its own transaction and commits it.
+          await database.deleteFrom("folder").where("id", "=", id).execute();
+          throw new FolderRefusal("default-exists");
+        }
+      }
       const key = await database
         .insertInto("folder_key")
         .values({ folder_id: id, generation: 1 })

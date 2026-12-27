@@ -50,6 +50,7 @@ test("names the migration table, the migrations, and refuses names that aren't p
   expect(createFolderMigrations({ schema: "calendar" }).map(({ name }) => name)).toEqual([
     "0001-folder",
     "0002-orphan-delete",
+    "0003-folder-default",
   ]);
   expect(createFolderMigrations({ schema: "credentials" })[0]!.sql).toContain("set search_path = credentials");
   expect(() => createFolderMigrations({ schema: "calendar; drop" })).toThrow();
@@ -61,6 +62,7 @@ test("lists every table it makes", async () => {
   const { rows } = await sql<{ table_name: string }>`select table_name from information_schema.tables
     where table_schema = 'calendar' and table_name <> ${FOLDER_MIGRATION_TABLE}`.execute(memory.database);
   expect(rows.map(({ table_name }) => table_name).sort()).toEqual([...FOLDER_TABLES].sort());
+  expect(FOLDER_TABLES).toContain("folder_default");
 });
 
 test("ids are UUIDv7", async () => {
@@ -403,4 +405,87 @@ test("an Access deleted in a transaction that first touched its member row still
   expect(await memory.database.selectFrom("folder_member").select("id").where("id", "=", memberId).execute()).toEqual(
     [],
   );
+});
+
+/** Makes a folder its owner's default; answers the row's account id. */
+const makeDefault = (folderId: string, accountId: string) =>
+  inTransaction((transaction) =>
+    transaction.insertInto("folder_default").values({ folder_id: folderId, account_id: accountId }).execute(),
+  );
+const defaultOf = (folderId: string) =>
+  memory.database.selectFrom("folder_default").select("account_id").where("folder_id", "=", folderId).execute();
+
+test("an account has at most one default folder, and only one it owns, kept by the database itself", async () => {
+  const first = await folder();
+  await makeDefault(first.folderId, first.accountId);
+  expect(await defaultOf(first.folderId)).toEqual([{ account_id: first.accountId }]);
+  const second = await folder();
+  await inTransaction((transaction) =>
+    transaction
+      .updateTable("folder_owner")
+      .set({ account_id: first.accountId })
+      .where("folder_id", "=", second.folderId)
+      .execute(),
+  );
+  await expect(makeDefault(second.folderId, first.accountId)).rejects.toThrow("folder_default_account_id_key");
+  await expect(makeDefault(first.folderId, first.accountId)).rejects.toThrow("folder_default_folder_id_key");
+  const stranger = await folder();
+  await expect(makeDefault(stranger.folderId, second.accountId)).rejects.toThrow("folder_default_owner_fkey");
+  const audit = await memory.database
+    .selectFrom("folder_default")
+    .select(["id", "created_at"])
+    .where("folder_id", "=", first.folderId)
+    .executeTakeFirstOrThrow();
+  expect(audit.id.charAt(14)).toBe("7");
+  expect(audit.created_at).toBeInstanceOf(Date);
+});
+
+test("a folder passing to another owner drops its default, whether the owner row is replaced or updated", async () => {
+  const replaced = await folder();
+  await makeDefault(replaced.folderId, replaced.accountId);
+  const nextOwner = await memory.createAccount();
+  await inTransaction(async (transaction) => {
+    await transaction.deleteFrom("folder_owner").where("folder_id", "=", replaced.folderId).execute();
+    await transaction
+      .insertInto("folder_owner")
+      .values({ folder_id: replaced.folderId, account_id: nextOwner })
+      .execute();
+  });
+  expect(await defaultOf(replaced.folderId)).toEqual([]);
+  const updated = await folder();
+  await makeDefault(updated.folderId, updated.accountId);
+  await inTransaction((transaction) =>
+    transaction
+      .updateTable("folder_owner")
+      .set({ account_id: nextOwner })
+      .where("folder_id", "=", updated.folderId)
+      .execute(),
+  );
+  expect(await defaultOf(updated.folderId)).toEqual([]);
+  // An update that keeps the owner keeps the default.
+  const kept = await folder();
+  await makeDefault(kept.folderId, kept.accountId);
+  await inTransaction((transaction) =>
+    transaction
+      .updateTable("folder_owner")
+      .set({ account_id: kept.accountId })
+      .where("folder_id", "=", kept.folderId)
+      .execute(),
+  );
+  expect(await defaultOf(kept.folderId)).toEqual([{ account_id: kept.accountId }]);
+  // The new owner may then make its own default.
+  await makeDefault(updated.folderId, nextOwner);
+  expect(await defaultOf(updated.folderId)).toEqual([{ account_id: nextOwner }]);
+});
+
+test("a default goes with its folder, and with its owner's account and everything else", async () => {
+  const deleted = await folder();
+  await makeDefault(deleted.folderId, deleted.accountId);
+  await inTransaction((transaction) => transaction.deleteFrom("folder").where("id", "=", deleted.folderId).execute());
+  expect(await defaultOf(deleted.folderId)).toEqual([]);
+  const gone = await folder();
+  await makeDefault(gone.folderId, gone.accountId);
+  await memory.deleteAccount(gone.accountId);
+  expect(await defaultOf(gone.folderId)).toEqual([]);
+  expect(await memory.database.selectFrom("folder").select("id").where("id", "=", gone.folderId).execute()).toEqual([]);
 });
