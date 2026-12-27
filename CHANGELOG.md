@@ -2,6 +2,10 @@
 
 What changed in each version of `@sharadox/encrypted-folder-web-library`, newest first.
 
+## 0.4.0
+
+maintenance-answer: answerMaintenance(request, { database, secret, extra?, empty? }), the one daily maintenance route for every product: CRON_SECRET Bearer only (401 otherwise, nothing run), emptyTrash, then the product's extra work, answering { trashEmptied, extra? }; 500 maintenance-failed if extra throws; never cached.
+
 ## 0.3.0
 
 One default folder per account: folder-create takes default: true (table folder_default, migration 0003-folder-default, one per account by a unique index, so two tabs at once leave one); a second is refused as 409 default-exists with nothing written; folder-list marks the caller's own default with default: true. Uses end-to-end-encryption-web-library 0.3.0's wire types.

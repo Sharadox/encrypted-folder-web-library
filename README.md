@@ -175,6 +175,16 @@ Every module is imported by its path: `@sharadox/encrypted-folder-web-library/<m
   connection, restoring its search path; answers the names applied.
 - `folder-database/type`: `FolderDatabase`, the tables for Kysely.
 - `trash-empty`: `emptyTrash(database, { now? })`, `TRASH_DAYS` (30).
+- `maintenance-answer`: `answerMaintenance(request, { database, secret, extra?, empty? })`, a product's daily
+  `GET /api/maintenance` for Vercel's cron: only `Authorization: Bearer <secret>` passes (SHA-256 digests compared in
+  constant time; no secret, a wrong token or no header answer 401 `{ error: "unauthorized" }` and nothing runs); then
+  `emptyTrash`, then the product's `extra(database)`, answering `{ trashEmptied }` plus `extra: <its result>` when there
+  is a hook; a throwing `extra` answers 500 `{ error: "maintenance-failed", trashEmptied }` without the error. Always
+  `cache-control: no-store`.
+  ```ts
+  export const GET = async (request: Request) =>
+    answerMaintenance(request, { database: (await runtime()).folderDatabase, secret: process.env.CRON_SECRET });
+  ```
 
 ### Handlers
 
