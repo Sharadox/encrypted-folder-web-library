@@ -198,6 +198,45 @@ function folderMigration(schema: string, accountTable: string, accessTable: stri
 }
 
 /**
+ * The second migration: a folder whose owner's account went, and a member whose account or Access went, go at once,
+ * in the statement that deleted the account or Access, not at commit. The checks at commit run in the order their
+ * rows changed: when the same transaction touched an owner or member row first (the account system's reset deletes
+ * the actors before the accounts, which sets the rows' `created_by` to null), that row's check ran before the
+ * deletion at commit and found the folder without an owner. A row deleted on purpose, its account still there (an
+ * owner or a type switched inside one transaction), is left to the checks at commit as before.
+ */
+function orphanDeleteMigration(schema: string, accountTable: string, accessTable: string): string {
+  const member = (type: "account" | "access", table: string) => `
+      create function folder_member_${type}_orphan_delete() returns trigger
+      language plpgsql set search_path = ${schema} as $$
+      begin
+        if not exists (select 1 from ${table} where id = old.${type}_id) then
+          delete from folder_member where id = old.folder_member_id
+            and not exists (select 1 from folder_member_account where folder_member_id = old.folder_member_id)
+            and not exists (select 1 from folder_member_access where folder_member_id = old.folder_member_id);
+        end if;
+        return null;
+      end $$;
+      create trigger folder_member_${type}_orphan_delete after delete on folder_member_${type}
+        for each row execute function folder_member_${type}_orphan_delete();`;
+  return `
+      ${member("account", accountTable)}
+      ${member("access", accessTable)}
+      create function folder_orphan_delete() returns trigger
+      language plpgsql set search_path = ${schema} as $$
+      begin
+        if not exists (select 1 from ${accountTable} where id = old.account_id) then
+          delete from folder where id = old.folder_id
+            and not exists (select 1 from folder_owner where folder_id = old.folder_id);
+        end if;
+        return null;
+      end $$;
+      create trigger folder_owner_orphan_delete after delete on folder_owner
+        for each row execute function folder_orphan_delete();
+`;
+}
+
+/**
  * encrypted-folder-web-library's migrations, forward only, for `migrate` (or `migrateFolder`, which runs them in the
  * right schema): the folders' tables in `schema` (each product its own: `calendar`, `credentials`), owners and
  * account members referencing `accountTable` (`account.account`), Access members `accessTable` (`account.access`),
@@ -216,5 +255,8 @@ export function createFolderMigrations({
   checkIdentifier(schema, "schema");
   checkIdentifier(accountTable, "table", { qualified: true });
   checkIdentifier(accessTable, "table", { qualified: true });
-  return [{ name: "0001-folder", sql: folderMigration(schema, accountTable, accessTable, actorTable) }];
+  return [
+    { name: "0001-folder", sql: folderMigration(schema, accountTable, accessTable, actorTable) },
+    { name: "0002-orphan-delete", sql: orphanDeleteMigration(schema, accountTable, accessTable) },
+  ];
 }

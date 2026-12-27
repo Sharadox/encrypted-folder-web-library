@@ -14,7 +14,7 @@ import type { FolderMigrationOptions } from "@sharadox/encrypted-folder-web-libr
  * Returns the names it applied. Run it as a deploy step, before the new code serves anyone.
  *
  * @example
- * await migrateFolder(database, { schema: "calendar" }); // ["0001-folder"], or [] when up to date
+ * await migrateFolder(database, { schema: "calendar" }); // ["0001-folder", "0002-orphan-delete"], or [] when up to date
  */
 export async function migrateFolder<Schema>(
   database: Kysely<Schema>,
