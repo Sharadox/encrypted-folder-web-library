@@ -5,6 +5,11 @@
 This file describes the repository itself, for language models and agents.
 
 - Repository: https://github.com/Sharadox/encrypted-folder-web-library (Sharadox organization; main branch `index`, work on `<feature>.development` → `development` → `index`)
+- Package: @sharadox/encrypted-folder-web-library; every module by path (`@sharadox/encrypted-folder-web-library/<module>`)
+- Used by: Sharadox Calendar (schema `calendar`) and Sharadox Credentials (schema `credentials`); the client side is @sharadox/end-to-end-encryption-web-library (`folder-client`), whose reference server `test-folder-server` this library matches on Postgres
+- Entry points: `folder-migrate` (migrateFolder: tables in a schema), `folder-api-answer` (answerFolderApi: one line per Next.js route), one handler per route (`folder-list`, `folder-create`, `folder-rename`, `folder-delete`, `folder-member-list|add|accept|set|remove`, `folder-key-rotate`, `item-list|read|create|write|move|delete|restore`), `trash-empty` (daily job), `test-folder-api` and `test-folder-database` (tests)
+- The site gives each request a FolderContext: the database (schema first in its search path), the caller `{ kind, identifier, ownerAccountId }` from account-web-library, `readPublicKeys`, and the acting Application Account; rate limits and request size are the site's
+- Answers: 200 JSON; refusals `{ "error": "invalid" | "unauthorized" | "forbidden" | "not-found" | "method-not-allowed" | "conflict" }` with 400/401/403/404/405/409
 - Agents: AGENTS.md (purpose, layout, commands, rules, how its specialist agent works); the workspace guide is https://github.com/Sharadox/sharadox-tool/blob/index/AGENTS.md
 - Commands: pnpm install, pnpm test:unit, pnpm build, pnpm lint, pnpm type-check, pnpm verify
 - License: Sharadox Open Source License (Licença de Código Aberto Sharadox) 0.3.0; LICENSE.md links the binding Portuguese text (source/license/portuguese.md) and the English translation (source/license/english.md)

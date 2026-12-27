@@ -6,6 +6,17 @@ The guide for any agent (or person) working in this repository. It is vendor-neu
 
 Server side of end-to-end encrypted folders (calendars, vaults): the folder, member, key-wrap and item tables for any schema, and the folder API's route handlers with their permission checks. The server stores only ciphertext.
 
+## Where it fits
+
+The server half of the end-to-end encrypted products (see the workspace's `plan/2026-12-26-privacy-encryption.md`):
+Sharadox Calendar and Sharadox Credentials migrate its tables into their own schema and route the folder API to its
+handlers. It never decrypts: it stores ciphertext, wraps and signatures and enforces write, delete and share. Its
+rules are those of end-to-end-encryption-web-library's reference server (`test-folder-server`); a change to the wire
+or the rules is made there first. It doesn't depend on the account system: the site resolves the caller and passes
+`readPublicKeys`, and the migrations take the account tables' names. Its tables follow the workspace's Database
+rules, built with database-web-library's helpers; its migrations are forward only (add a new numbered one, never
+edit an applied one).
+
 ## Layout
 
 - `source/`: the code, one thing per folder named after it (`index.ts(x)`, with `type.ts`, `index.module.scss`, `unit-test.ts(x)`, `benchmark-test.ts` beside it); imports use the package name (`@sharadox/<repository>/…`), never `@/`
