@@ -2,6 +2,26 @@
 
 What changed in each version of `@sharadox/encrypted-folder-web-library`, newest first.
 
+## 0.7.1
+
+Migration 0005-member-delete-actor: a shared folder's member deleting its account (acting as its own Application Account, which the deletion removes) no longer fails on folder_key_rotation's created_by; the mark is then a system job's. Tested through account-web-library's real asActor and deleteAccount.
+
+## 0.7.0
+
+A write while the folder waits for its next key is refused with its own reason, rotation (409), apart from a stale generation's conflict.
+
+## 0.6.1
+
+end-to-end-encryption 0.5.0 (folderRotate), one copy with the products.
+
+## 0.6.0
+
+A member's deleted account or Access marks its folder for a new key in the database itself: writes wait until a member who may share sends the next generation.
+
+## 0.5.0
+
+Authorization through the account system: FOLDER_ACTIONS, FOLDER_ROUTE_WAY and FolderContext.authorize, asked before every route, a refusal answering 403 with its reason.
+
 ## 0.4.0
 
 maintenance-answer: answerMaintenance(request, { database, secret, extra?, empty? }), the one daily maintenance route for every product: CRON_SECRET Bearer only (401 otherwise, nothing run), emptyTrash, then the product's extra work, answering { trashEmptied, extra? }; 500 maintenance-failed if extra throws; never cached.

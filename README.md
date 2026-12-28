@@ -119,13 +119,17 @@ const context: FolderContext = {
 - **Removing a member** makes it former (kept, with its public keys, to check what it signed), deletes its wraps at
   once and starts a **rotation**: until the remover's client sends the next generation, with a wrap for every
   current member and the rewrapped key of every item (trash included), each exactly once, writes are refused.
+- **A member's account or Access deleted** (not one already removed) had the folder key too, so the database marks
+  the folder for a rotation itself (migration `0004-member-delete-rotation`): writes are refused and folder-list
+  says `rotation: true` until a member who may share sends the next generation (end-to-end-encryption-web-library's
+  `folderRotate`). Any number of departures make one rotation.
 - **Generations:** every write names the folder key's generation it encrypted under; any other one, or one during a
   rotation, is a conflict.
 - **Ids** of folders and items are UUIDv7s made in the client (the associated data needs them first): checked, and a
   taken one is a conflict.
 - **Answers:** 200 with JSON; refusals `{ "error": reason }`: `invalid` 400 (a body of the wrong shape, checked
   before anything else), `unauthorized` 401, `forbidden` 403, `not-found` 404 (an id that can't exist is simply not
-  found), `method-not-allowed` 405, `conflict` 409, `default-exists` 409.
+  found), `method-not-allowed` 405, `conflict` 409, `default-exists` 409, `rotation` 409 (a write while the folder waits for its next generation).
 
 ## Tables
 
@@ -160,6 +164,15 @@ plain unique index on `account_id`, and a foreign key `(folder_id, account_id)` 
 pair) keeps the copy right: it can only name the folder's owner, and goes with the owner row (the folder deleted, the
 owner's account deleted, or the owner row replaced to pass the folder on). A trigger before an update of the owner
 row that changes it drops the default too.
+
+Migration `0004-member-delete-rotation` replaces the member orphan triggers: when a member's account or Access is
+deleted and the member wasn't former, the folder gets its `folder_key_rotation` row (once).
+
+Migration `0005-member-delete-actor` writes those triggers again for the account site's real path: an account
+deleting itself acts as its own Application Account (account-web-library's `asActor`), which the same deletion
+removes, so the mark would name a gone actor and the whole deletion would be refused. A gone actor is set aside for
+the mark (a system job: no `created_by`) and put back after it; a living one (an account deleting one of its
+Accesses) still signs it. Products migrated with 0004 need 0005 before a member can delete their account.
 
 ## API
 
@@ -212,7 +225,13 @@ Each takes `(context: FolderContext, input)` and answers `FolderAnswer` (`{ stat
 | `item-restore`         | `restoreItem`        | `POST /api/item/restore`         | `{ itemId }`                                                         |
 
 - `folder-api-answer`: `answerFolderApi(request, context)`: routes a Web `Request` to its handler and answers a
-  `Response` (JSON, `cache-control: no-store`).
+  `Response` (JSON, `cache-control: no-store`). With `context.authorize` it first asks the account system about the
+  route's Action and way (`FOLDER_ROUTE_WAY`): a refusal answers 403 `{ error: "forbidden", reason }` (`prohibition`
+  for a Ban, `authentication` for a way needing a fresh sign-in), before the body is read.
+- `folder-route-way`: `FOLDER_ACTIONS` (`folder`, `item`, `folder-member`), the Actions a product declares in every
+  way, and `FOLDER_ROUTE_WAY`, each route's `{ action, way }` (lists and reads `read`; makes `create`; rename, key
+  rotate, move, restore, member set and accept `write`; delete and member remove `delete`). Types `FolderAction`,
+  `FolderWay`, `FolderRouteWay`, `FolderAuthorization` in `folder-route-way/type`.
 - `folder-api-path`: `FOLDER_API_PATH`, every path of the API (end-to-end-encryption-web-library's own list).
 - `folder-api-type/type`: the wire types (`FolderEntry`, `MemberEntry`, `ItemEntry`, `ItemPage`, `FolderApiBody`…).
   They are end-to-end-encryption-web-library's `folder-api/type`, re-exported, so server and client never drift.

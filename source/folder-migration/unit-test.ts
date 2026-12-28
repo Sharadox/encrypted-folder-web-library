@@ -8,6 +8,14 @@ import {
 import { createTestFolderDatabase } from "@sharadox/encrypted-folder-web-library/test-folder-database";
 import type { TestFolderDatabase } from "@sharadox/encrypted-folder-web-library/test-folder-database/type";
 import type { FolderDatabase } from "@sharadox/encrypted-folder-web-library/folder-database/type";
+import { migrateFolder } from "@sharadox/encrypted-folder-web-library/folder-migrate";
+import { createTestServer } from "@sharadox/account-web-library/test-server";
+import { createTestAccount } from "@sharadox/account-web-library/test-account";
+import { createTestApplication, joinTestApplication } from "@sharadox/account-web-library/test-application";
+import { signInByEmail } from "@sharadox/account-web-library/test-authentication";
+import { asActor } from "@sharadox/account-web-library/actor";
+import { deleteAccount } from "@sharadox/account-web-library/account-delete";
+import { deleteAccess } from "@sharadox/account-web-library/access-delete";
 
 let memory: TestFolderDatabase;
 beforeAll(async () => {
@@ -51,6 +59,8 @@ test("names the migration table, the migrations, and refuses names that aren't p
     "0001-folder",
     "0002-orphan-delete",
     "0003-folder-default",
+    "0004-member-delete-rotation",
+    "0005-member-delete-actor",
   ]);
   expect(createFolderMigrations({ schema: "credentials" })[0]!.sql).toContain("set search_path = credentials");
   expect(() => createFolderMigrations({ schema: "calendar; drop" })).toThrow();
@@ -489,3 +499,141 @@ test("a default goes with its folder, and with its owner's account and everythin
   expect(await defaultOf(gone.folderId)).toEqual([]);
   expect(await memory.database.selectFrom("folder").select("id").where("id", "=", gone.folderId).execute()).toEqual([]);
 });
+
+test("a member's account or Access deleted marks its folder for a new key, once; a former one doesn't", async () => {
+  const owned = await folder();
+  const memberAccountId = await memory.createAccount();
+  const accessId = await memory.createAccess();
+  const formerAccountId = await memory.createAccount();
+  await inTransaction(async (transaction) => {
+    await transaction.insertInto("folder_key").values({ folder_id: owned.folderId, generation: 1 }).execute();
+    for (const [table, column, id] of [
+      ["folder_member_account", "account_id", memberAccountId],
+      ["folder_member_access", "access_id", accessId],
+      ["folder_member_account", "account_id", formerAccountId],
+    ] as const) {
+      const { id: memberId } = await transaction
+        .insertInto("folder_member")
+        .values({ folder_id: owned.folderId })
+        .returning("id")
+        .executeTakeFirstOrThrow();
+      await transaction
+        .insertInto(table)
+        .values({ folder_member_id: memberId, [column]: id } as never)
+        .execute();
+      if (id === formerAccountId)
+        await transaction.insertInto("folder_member_former").values({ folder_member_id: memberId }).execute();
+    }
+  });
+  const state = async () => {
+    const { rows } = await sql<Record<string, number>>`select
+      (select count(*)::integer from folder_key_rotation where folder_id = ${owned.folderId}) as rotation,
+      (select count(*)::integer from folder_member where folder_id = ${owned.folderId}) as member`.execute(
+      memory.database,
+    );
+    return rows[0];
+  };
+  expect(await state()).toEqual({ rotation: 0, member: 4 });
+  // A removed member already gave its place up (its removal rotated): its account going changes nothing.
+  await memory.deleteAccount(formerAccountId);
+  expect(await state()).toEqual({ rotation: 0, member: 3 });
+  await memory.deleteAccount(memberAccountId);
+  expect(await state()).toEqual({ rotation: 1, member: 2 });
+  // One rotation for any number of departures.
+  await memory.deleteAccess(accessId);
+  expect(await state()).toEqual({ rotation: 1, member: 1 });
+  // The owner going takes the folder and its rotation.
+  await memory.deleteAccount(owned.accountId);
+  expect(await state()).toEqual({ rotation: 0, member: 0 });
+});
+
+// The real path: the account site deletes an account (or an Access) acting as the account's own Application Account
+// (`asActor`, which sets every product schema's actor setting), so the actor is gone by the time the folder's
+// trigger marks the folder for a new key. The mark is a system job then (no `created_by`), and the deletion succeeds.
+test.each(["calendar", "credentials"])(
+  "in %s, a shared folder's member deleting its account or an Access acting as itself succeeds and marks the folder for a new key",
+  async (schema) => {
+    const testServer = await createTestServer();
+    const { server } = testServer;
+    try {
+      await migrateFolder(server.database as never, { schema });
+      const table = (name: string) => sql.table(`${schema}.${name}`);
+      const owner = await createTestAccount(server.database, "owner");
+      const applicationId = await createTestApplication(server.database, owner.accountId);
+      /** A folder of the owner shared with one member (an account or an Access); answers its id. */
+      const shared = async (member: { account_id: string } | { access_id: string }) => {
+        const folderId = fresh();
+        await server.database.transaction().execute(async (transaction) => {
+          await sql`insert into ${table("folder")} (id, metadata_ciphertext, metadata_signature, metadata_signing_public_key)
+            values (${folderId}, 'c', 's', 'k')`.execute(transaction);
+          await sql`insert into ${table("folder_owner")} (folder_id, account_id) values (${folderId}, ${owner.accountId})`.execute(
+            transaction,
+          );
+          const { rows } = await sql<{
+            id: string;
+          }>`insert into ${table("folder_member")} (folder_id) values (${folderId}) returning id`.execute(transaction);
+          const memberId = rows[0]!.id;
+          if ("account_id" in member)
+            await sql`insert into ${table("folder_member_account")} (folder_member_id, account_id)
+              values (${memberId}, ${member.account_id})`.execute(transaction);
+          else
+            await sql`insert into ${table("folder_member_access")} (folder_member_id, access_id)
+              values (${memberId}, ${member.access_id})`.execute(transaction);
+        });
+        return folderId;
+      };
+      const rotations = async (folderId: string) => {
+        const { rows } = await sql<{
+          created_by: string | null;
+        }>`select created_by from ${table("folder_key_rotation")} where folder_id = ${folderId}`.execute(
+          server.database,
+        );
+        return rows;
+      };
+      const actingAs = (accountId: string, work: (database: typeof server.database) => Promise<unknown>) =>
+        asActor(server.database, { accountId, applicationId }, (database) => work(database));
+
+      // An account member deletes its account.
+      const member = await createTestAccount(server.database, "member");
+      await joinTestApplication(server.database, { accountId: member.accountId, applicationId });
+      const accountFolder = await shared({ account_id: member.accountId });
+      expect(
+        await actingAs(member.accountId, (database) =>
+          deleteAccount({ ...server, database }, { accountId: member.accountId }),
+        ),
+      ).toEqual({ deleted: true });
+      expect(await rotations(accountFolder)).toEqual([{ created_by: null }]);
+
+      // An account whose Access is a member deletes that Access: it still acts, so the mark is its own.
+      await createTestAccount(server.database, "agent");
+      const agent = await signInByEmail(testServer, "agent@example.com");
+      await joinTestApplication(server.database, { accountId: agent.accountId, applicationId });
+      const accessFolder = await shared({ access_id: agent.accessId });
+      expect(
+        await actingAs(agent.accountId, (database) =>
+          deleteAccess(database, { accountId: agent.accountId, accessId: agent.accessId }),
+        ),
+      ).toEqual({ deleted: true });
+      const { id: agentActor } = await server.database
+        .selectFrom("application_account")
+        .select("id")
+        .where("account_id", "=", agent.accountId)
+        .executeTakeFirstOrThrow();
+      expect(await rotations(accessFolder)).toEqual([{ created_by: agentActor }]);
+
+      // An account whose Access is a member deletes its account: the Access goes with it.
+      await createTestAccount(server.database, "other");
+      const other = await signInByEmail(testServer, "other@example.com");
+      await joinTestApplication(server.database, { accountId: other.accountId, applicationId });
+      const otherFolder = await shared({ access_id: other.accessId });
+      expect(
+        await actingAs(other.accountId, (database) =>
+          deleteAccount({ ...server, database }, { accountId: other.accountId }),
+        ),
+      ).toEqual({ deleted: true });
+      expect(await rotations(otherFolder)).toEqual([{ created_by: null }]);
+    } finally {
+      await testServer.close();
+    }
+  },
+);

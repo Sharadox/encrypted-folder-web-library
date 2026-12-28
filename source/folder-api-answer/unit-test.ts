@@ -94,3 +94,40 @@ test("the whole flow of two people and an agent, over HTTP: create, share, accep
     "Dentist",
   );
 });
+
+test("asks the site's authorize for the route's Action and way before anything else is read, answering 403 with its reason", async () => {
+  const owner = await api.addAccount("authorize-owner");
+  const asked: string[] = [];
+  const refusing = new Set(["item:create", "folder:create"]);
+  const context = {
+    ...api.context(owner),
+    authorize: async ({ action, way }: { action: string; way: string }) => {
+      asked.push(`${action}:${way}`);
+      if (action === "folder" && way === "create") return { allowed: false as const, reason: "authentication" };
+      return refusing.has(`${action}:${way}`)
+        ? { allowed: false as const, reason: "prohibition" }
+        : { allowed: true as const };
+    },
+  };
+  const list = await answerFolderApi(new Request(new URL("/api/folder/list", ADDRESS)), context);
+  expect(list.status).toBe(200);
+  // Refused before the body is even parsed: a body that isn't JSON still gets the refusal.
+  const created = await answerFolderApi(
+    new Request(new URL("/api/item/create", ADDRESS), { method: "POST", body: "{nope" }),
+    context,
+  );
+  expect({ status: created.status, body: await created.json() }).toEqual({
+    status: 403,
+    body: { error: "forbidden", reason: "prohibition" },
+  });
+  const folder = await answerFolderApi(
+    new Request(new URL("/api/folder/create", ADDRESS), { method: "POST", body: "{}" }),
+    context,
+  );
+  expect(await folder.json()).toEqual({ error: "forbidden", reason: "authentication" });
+  expect(asked).toEqual(["folder:read", "item:create", "folder:create"]);
+  // A missing caller, an unknown path or a wrong method never reach authorize.
+  await answerFolderApi(new Request(new URL("/api/item/create", ADDRESS)), context);
+  await answerFolderApi(new Request(new URL("/api/item/unknown", ADDRESS)), context);
+  expect(asked).toHaveLength(3);
+});
