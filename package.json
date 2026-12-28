@@ -61,7 +61,7 @@
   },
   "devDependencies": {
     "@electric-sql/pglite": "0.5.16",
-    "@sharadox/account-web-library": "^0.43.1",
+    "@sharadox/account-web-library": "0.43.2-member-anonymous.439",
     "@sharadox/es-lint-configuration-web-library": "^0.1.5",
     "@sharadox/library-build-web-library": "^0.3.2",
     "@sharadox/prettier-configuration-web-library": "^0.1.4",
