@@ -1,6 +1,6 @@
 {
   "name": "@sharadox/encrypted-folder-web-library",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Server side of end-to-end encrypted folders (calendars, vaults): the folder, member, key-wrap and item tables for any schema, and the folder API's route handlers with their permission checks. The server stores only ciphertext.",
   "private": false,
   "license": "SEE LICENSE IN LICENSE.md",
@@ -61,6 +61,7 @@
   },
   "devDependencies": {
     "@electric-sql/pglite": "0.5.16",
+    "@sharadox/account-web-library": "0.43.1-development.432",
     "@sharadox/es-lint-configuration-web-library": "^0.1.4",
     "@sharadox/library-build-web-library": "^0.3.1",
     "@sharadox/prettier-configuration-web-library": "^0.1.3",

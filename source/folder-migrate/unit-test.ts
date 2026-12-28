@@ -16,6 +16,7 @@ test("makes the tables in each product's schema once, side by side, and leaves t
       "0002-orphan-delete",
       "0003-folder-default",
       "0004-member-delete-rotation",
+      "0005-member-delete-actor",
     ]);
     expect(await migrateFolder(database, { schema: "calendar" })).toEqual([]);
     expect(await migrateFolder(database, { schema: "credentials" })).toEqual([
@@ -23,6 +24,7 @@ test("makes the tables in each product's schema once, side by side, and leaves t
       "0002-orphan-delete",
       "0003-folder-default",
       "0004-member-delete-rotation",
+      "0005-member-delete-actor",
     ]);
     const { rows } = await sql<{ schema: string }>`select table_schema as schema from information_schema.tables
       where table_name = 'item_version' order by table_schema`.execute(database);
