@@ -33,6 +33,7 @@ export const FOLDER_TABLES = [
   "folder_member_share",
   "folder_member_invitation",
   "folder_member_former",
+  "folder_member_anonymous",
   "folder_key_wrap",
   "item",
   "item_version",
@@ -254,6 +255,7 @@ function memberDeleteRotationMigration(
   accountTable: string,
   accessTable: string,
   actorTable?: string,
+  anonymous = false,
 ): string {
   // From the fifth migration on, an actor that went in the same deletion (the account deleting itself, acting as its
   // own Application Account) is set aside while the folder is marked, so the mark is a system job's.
@@ -267,6 +269,9 @@ function memberDeleteRotationMigration(
             ${insert}
             if gone then perform set_config('${schema}.actor', actor, true); end if;`
     : insert;
+  const keepAnonymous = anonymous
+    ? "\n            and not exists (select 1 from folder_member_anonymous where folder_member_id = old.folder_member_id)"
+    : "";
   const member = (type: "account" | "access", table: string) => `
       create or replace function folder_member_${type}_orphan_delete() returns trigger
       language plpgsql set search_path = ${schema} as $$
@@ -280,7 +285,7 @@ function memberDeleteRotationMigration(
               and exists (select 1 from folder where id = m.folder_id);
           delete from folder_member where id = old.folder_member_id
             and not exists (select 1 from folder_member_account where folder_member_id = old.folder_member_id)
-            and not exists (select 1 from folder_member_access where folder_member_id = old.folder_member_id);
+            and not exists (select 1 from folder_member_access where folder_member_id = old.folder_member_id)${keepAnonymous};
           if departed is not null then
             ${mark}
           end if;
@@ -290,6 +295,88 @@ function memberDeleteRotationMigration(
   return `
       ${member("account", accountTable)}
       ${member("access", accessTable)}
+`;
+}
+
+/**
+ * The sixth migration: an account or Access deleted stays, in every folder it belonged to but its own, an anonymous
+ * former member (`folder_member_anonymous`): no account or Access link and nothing personal, only its public keys and
+ * their generation (an Access's keys have one, 1), so the items and wraps it signed still verify. A trigger before the
+ * account's or Access's row goes (its keys are still there then) copies its latest public keys into each of its
+ * memberships, marks a current one former and its folder for a new key (as removing it would), and deletes its wraps
+ * and permissions; the type check then counts the anonymous row as the member's type, and the orphan functions keep
+ * it. An account or Access without keys (it never held a folder key) leaves no anonymous member, as before. The
+ * triggers live on the account system's tables, named after this schema, one per product.
+ */
+function memberAnonymousMigration(
+  schema: string,
+  accountTable: string,
+  accessTable: string,
+  accountKeyTable: string,
+  accessKeyTable: string,
+  actorTable: string,
+): string {
+  const departure = (type: "account" | "access", table: string, keys: string, generation: string) => `
+      create function folder_member_${type}_anonymous_keep() returns trigger
+      language plpgsql set search_path = ${schema} as $$
+      declare
+        found record;
+        member record;
+      begin
+        select ${generation} as generation, encryption_public_key, signing_public_key into found from ${keys}
+          where ${type}_id = old.id${type === "account" ? " order by generation desc" : ""} limit 1;
+        if found is null then return old; end if;
+        for member in select m.id, m.folder_id,
+            exists (select 1 from folder_member_former f where f.folder_member_id = m.id) as former
+          from folder_member m join folder_member_${type} t on t.folder_member_id = m.id
+          where t.${type}_id = old.id${
+            type === "account"
+              ? `
+            and not exists (select 1 from folder_owner o where o.folder_id = m.folder_id and o.account_id = old.id)`
+              : ""
+          } loop
+          insert into folder_member_anonymous (folder_member_id, generation, encryption_public_key, signing_public_key)
+            values (member.id, found.generation, found.encryption_public_key, found.signing_public_key);
+          if not member.former then
+            insert into folder_member_former (folder_member_id) values (member.id);
+            insert into folder_key_rotation (folder_id) values (member.folder_id) on conflict (folder_id) do nothing;
+          end if;
+          delete from folder_key_wrap where folder_member_id = member.id;
+          delete from folder_member_write where folder_member_id = member.id;
+          delete from folder_member_delete where folder_member_id = member.id;
+          delete from folder_member_share where folder_member_id = member.id;
+          delete from folder_member_invitation where folder_member_id = member.id;
+        end loop;
+        return old;
+      end $$;
+      create trigger ${schema}_folder_member_anonymous_keep before delete on ${table}
+        for each row execute function ${schema}.folder_member_${type}_anonymous_keep();`;
+  return `
+      create table folder_member_anonymous (
+        ${ID},
+        folder_member_id uuid not null unique references folder_member (id) on delete cascade,
+        generation integer not null check (generation >= 1),
+        ${encoded("encryption_public_key")},
+        ${encoded("signing_public_key")}
+      );
+      select audit_columns('folder_member_anonymous');
+      drop trigger folder_member_type on folder_member;
+      drop trigger folder_member_account_type on folder_member_account;
+      drop trigger folder_member_access_type on folder_member_access;
+      ${createTypeCheck("folder_member", ["folder_member_account", "folder_member_access", "folder_member_anonymous"], "exactly-one")}
+
+      create or replace function folder_member_without_type_delete() returns trigger
+      language plpgsql set search_path = ${schema} as $$
+      begin
+        delete from folder_member where id = old.folder_member_id
+          and not exists (select 1 from folder_member_account where folder_member_id = old.folder_member_id)
+          and not exists (select 1 from folder_member_access where folder_member_id = old.folder_member_id)
+          and not exists (select 1 from folder_member_anonymous where folder_member_id = old.folder_member_id);
+        return null;
+      end $$;
+      ${memberDeleteRotationMigration(schema, accountTable, accessTable, actorTable, true)}
+      ${departure("account", accountTable, accountKeyTable, "generation")}
+      ${departure("access", accessTable, accessKeyTable, "1")}
 `;
 }
 
@@ -342,10 +429,14 @@ export function createFolderMigrations({
   accountTable = "account.account",
   accessTable = "account.access",
   actorTable = "account.application_account",
+  accountKeyTable = "account.account_key",
+  accessKeyTable = "account.access_key",
 }: FolderMigrationOptions): Migration[] {
   checkIdentifier(schema, "schema");
   checkIdentifier(accountTable, "table", { qualified: true });
   checkIdentifier(accessTable, "table", { qualified: true });
+  checkIdentifier(accountKeyTable, "table", { qualified: true });
+  checkIdentifier(accessKeyTable, "table", { qualified: true });
   return [
     { name: "0001-folder", sql: folderMigration(schema, accountTable, accessTable, actorTable) },
     { name: "0002-orphan-delete", sql: orphanDeleteMigration(schema, accountTable, accessTable) },
@@ -354,6 +445,10 @@ export function createFolderMigrations({
     {
       name: "0005-member-delete-actor",
       sql: memberDeleteRotationMigration(schema, accountTable, accessTable, actorTable),
+    },
+    {
+      name: "0006-member-delete-anonymous",
+      sql: memberAnonymousMigration(schema, accountTable, accessTable, accountKeyTable, accessKeyTable, actorTable),
     },
   ];
 }

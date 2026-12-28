@@ -12,8 +12,8 @@ importers:
         specifier: ^0.9.0
         version: 0.9.0(@electric-sql/pglite@0.5.16)(eslint@9.39.5)
       '@sharadox/end-to-end-encryption-web-library':
-        specifier: ^0.5.1
-        version: 0.5.1
+        specifier: 0.6.0-member-anonymous.38
+        version: 0.6.0-member-anonymous.38
       '@sharadox/web-library':
         specifier: ^0.14.0
         version: 0.14.0
@@ -924,6 +924,11 @@ packages:
 
   '@sharadox/end-to-end-encryption-web-library@0.5.1':
     resolution: {integrity: sha512-5jfx3egsN8Zdc8Z7ieZITeS7MfOUT1jNb+UCj7/QdnxLthLQqBjF/d+bZLokQAv2MzvgkpNLlW0GssHGiJBYTA==}
+    engines: {node: '>=26'}
+    hasBin: true
+
+  '@sharadox/end-to-end-encryption-web-library@0.6.0-member-anonymous.38':
+    resolution: {integrity: sha512-Va9KbrgLeQvxgrSsMXE6qk7NxwDZsr0awLmoWr0X1yf0txyYdEo/4tZSX3spDCI7Pz8xKPqxrYNHTQVXpTGRXw==}
     engines: {node: '>=26'}
     hasBin: true
 
@@ -3241,6 +3246,11 @@ snapshots:
       nodemailer: 10.6.11
 
   '@sharadox/end-to-end-encryption-web-library@0.5.1':
+    dependencies:
+      '@scure/bip39': 2.5.0
+      '@sharadox/web-library': 0.14.0
+
+  '@sharadox/end-to-end-encryption-web-library@0.6.0-member-anonymous.38':
     dependencies:
       '@scure/bip39': 2.5.0
       '@sharadox/web-library': 0.14.0

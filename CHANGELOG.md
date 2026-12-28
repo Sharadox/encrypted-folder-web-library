@@ -2,6 +2,10 @@
 
 What changed in each version of `@sharadox/encrypted-folder-web-library`, newest first.
 
+## 0.8.0
+
+Migration 0006-member-delete-anonymous: a deleted account or Access stays, in the folders it belonged to (not its own), an anonymous former member with only its public keys and their generation, so the items it signed still verify; folder-member-list gives it as kind anonymous with identifier null. New options accountKeyTable and accessKeyTable. end-to-end-encryption-web-library 0.6.
+
 ## 0.7.1
 
 Migration 0005-member-delete-actor: a shared folder's member deleting its account (acting as its own Application Account, which the deletion removes) no longer fails on folder_key_rotation's created_by; the mark is then a system job's. Tested through account-web-library's real asActor and deleteAccount.

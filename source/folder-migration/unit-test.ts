@@ -61,6 +61,7 @@ test("names the migration table, the migrations, and refuses names that aren't p
     "0003-folder-default",
     "0004-member-delete-rotation",
     "0005-member-delete-actor",
+    "0006-member-delete-anonymous",
   ]);
   expect(createFolderMigrations({ schema: "credentials" })[0]!.sql).toContain("set search_path = credentials");
   expect(() => createFolderMigrations({ schema: "calendar; drop" })).toThrow();
@@ -632,6 +633,168 @@ test.each(["calendar", "credentials"])(
         ),
       ).toEqual({ deleted: true });
       expect(await rotations(otherFolder)).toEqual([{ created_by: null }]);
+    } finally {
+      await testServer.close();
+    }
+  },
+);
+
+// An account or Access deleted leaves, in every folder it belonged to (not its own), an anonymous former member: no
+// account or Access link, nothing but its public keys and their generation, so the items it signed still verify.
+test.each(["calendar", "credentials"])(
+  "in %s, a deleted account or Access stays an anonymous former member with only its public keys",
+  async (schema) => {
+    const testServer = await createTestServer();
+    const { server } = testServer;
+    try {
+      await migrateFolder(server.database as never, { schema });
+      const table = (name: string) => sql.table(`${schema}.${name}`);
+      const owner = await createTestAccount(server.database, "owner");
+      const applicationId = await createTestApplication(server.database, owner.accountId);
+      const rows = async <Row>(query: ReturnType<typeof sql>) => (await query.execute(server.database)).rows as Row[];
+      /** A member of a new folder of the owner, holding a wrap and every permission; answers the ids. */
+      const join = async (member: { account_id: string } | { access_id: string }) => {
+        const folderId = fresh();
+        const memberId = await server.database.transaction().execute(async (transaction) => {
+          await sql`insert into ${table("folder")} (id, metadata_ciphertext, metadata_signature, metadata_signing_public_key)
+            values (${folderId}, 'c', 's', 'k')`.execute(transaction);
+          await sql`insert into ${table("folder_owner")} (folder_id, account_id) values (${folderId}, ${owner.accountId})`.execute(
+            transaction,
+          );
+          const key = (
+            await sql<{
+              id: string;
+            }>`insert into ${table("folder_key")} (folder_id, generation) values (${folderId}, 1) returning id`.execute(
+              transaction,
+            )
+          ).rows[0]!.id;
+          const id = (
+            await sql<{
+              id: string;
+            }>`insert into ${table("folder_member")} (folder_id) values (${folderId}) returning id`.execute(transaction)
+          ).rows[0]!.id;
+          if ("account_id" in member)
+            await sql`insert into ${table("folder_member_account")} (folder_member_id, account_id)
+              values (${id}, ${member.account_id})`.execute(transaction);
+          else
+            await sql`insert into ${table("folder_member_access")} (folder_member_id, access_id)
+              values (${id}, ${member.access_id})`.execute(transaction);
+          for (const type of ["write", "delete", "share", "invitation"])
+            await sql`insert into ${table(`folder_member_${type}`)} (folder_member_id) values (${id})`.execute(
+              transaction,
+            );
+          await sql`insert into ${table("folder_key_wrap")} (folder_key_id, folder_member_id, wrapped_key, signature, signing_public_key)
+            values (${key}, ${id}, 'w', 's', 'k')`.execute(transaction);
+          return id;
+        });
+        return { folderId, memberId };
+      };
+      /** What is left of a member: its anonymous keys, and whether anything else of it remains. */
+      const left = async (memberId: string) => {
+        const [state] = await rows<Record<string, unknown>>(sql`select
+          (select count(*)::integer from ${table("folder_member")} where id = ${memberId}) as member,
+          (select count(*)::integer from ${table("folder_member_account")} where folder_member_id = ${memberId}) +
+          (select count(*)::integer from ${table("folder_member_access")} where folder_member_id = ${memberId}) as link,
+          (select count(*)::integer from ${table("folder_member_former")} where folder_member_id = ${memberId}) as former,
+          (select count(*)::integer from ${table("folder_key_wrap")} where folder_member_id = ${memberId}) +
+          (select count(*)::integer from ${table("folder_member_write")} where folder_member_id = ${memberId}) +
+          (select count(*)::integer from ${table("folder_member_delete")} where folder_member_id = ${memberId}) +
+          (select count(*)::integer from ${table("folder_member_share")} where folder_member_id = ${memberId}) +
+          (select count(*)::integer from ${table("folder_member_invitation")} where folder_member_id = ${memberId}) as rest`);
+        const anonymous = await rows<Record<string, unknown>>(
+          sql`select generation, encryption_public_key, signing_public_key from ${table("folder_member_anonymous")} where folder_member_id = ${memberId}`,
+        );
+        return { ...state, anonymous };
+      };
+      const rotations = async (folderId: string) =>
+        (
+          await rows<{ count: number }>(
+            sql`select count(*)::integer as count from ${table("folder_key_rotation")} where folder_id = ${folderId}`,
+          )
+        )[0]!.count;
+      const actingAs = (accountId: string, work: (database: typeof server.database) => Promise<unknown>) =>
+        asActor(server.database, { accountId, applicationId }, (database) => work(database));
+      const keys = async (accountId: string, generation: number, encryption: string, signing: string) =>
+        sql`insert into account.account_key (account_id, generation, encryption_public_key, signing_public_key, private_key_ciphertext)
+          values (${accountId}, ${generation}, ${encryption}, ${signing}, 'x')`.execute(server.database);
+
+      // An account member deletes its account: its latest keys stay, nothing else.
+      const member = await createTestAccount(server.database, "member");
+      await joinTestApplication(server.database, { accountId: member.accountId, applicationId });
+      await keys(member.accountId, 1, "old-encryption", "old-signing");
+      await keys(member.accountId, 2, "member-encryption", "member-signing");
+      const shared = await join({ account_id: member.accountId });
+      const removed = await join({ account_id: member.accountId });
+      await sql`insert into ${table("folder_member_former")} (folder_member_id) values (${removed.memberId})`.execute(
+        server.database,
+      );
+      await sql`delete from ${table("folder_key_wrap")} where folder_member_id = ${removed.memberId}`.execute(
+        server.database,
+      );
+      const ownFolder = fresh();
+      await server.database.transaction().execute(async (transaction) => {
+        await sql`insert into ${table("folder")} (id, metadata_ciphertext, metadata_signature, metadata_signing_public_key)
+          values (${ownFolder}, 'c', 's', 'k')`.execute(transaction);
+        await sql`insert into ${table("folder_owner")} (folder_id, account_id) values (${ownFolder}, ${member.accountId})`.execute(
+          transaction,
+        );
+        const id = (
+          await sql<{
+            id: string;
+          }>`insert into ${table("folder_member")} (folder_id) values (${ownFolder}) returning id`.execute(transaction)
+        ).rows[0]!.id;
+        await sql`insert into ${table("folder_member_account")} (folder_member_id, account_id) values (${id}, ${member.accountId})`.execute(
+          transaction,
+        );
+      });
+      expect(
+        await actingAs(member.accountId, (database) =>
+          deleteAccount({ ...server, database }, { accountId: member.accountId }),
+        ),
+      ).toEqual({ deleted: true });
+      const anonymousKeys = [
+        { generation: 2, encryption_public_key: "member-encryption", signing_public_key: "member-signing" },
+      ];
+      expect(await left(shared.memberId)).toEqual({ member: 1, link: 0, former: 1, rest: 0, anonymous: anonymousKeys });
+      expect(await rotations(shared.folderId)).toBe(1);
+      // A member removed before (no key since) keeps its keys too, and starts no rotation.
+      expect(await left(removed.memberId)).toEqual({
+        member: 1,
+        link: 0,
+        former: 1,
+        rest: 0,
+        anonymous: anonymousKeys,
+      });
+      expect(await rotations(removed.folderId)).toBe(0);
+      // Its own folder went with it, keeping nothing.
+      expect(await rows(sql`select id from ${table("folder")} where id = ${ownFolder}`)).toEqual([]);
+
+      // An account deletes one of its Accesses (and still acts): the Access's keys stay, generation 1.
+      const agent = await createTestAccount(server.database, "agent");
+      const signed = await signInByEmail(testServer, "agent@example.com");
+      await joinTestApplication(server.database, { accountId: agent.accountId, applicationId });
+      await sql`insert into account.access_key (access_id, encryption_public_key, signing_public_key)
+        values (${signed.accessId}, 'access-encryption', 'access-signing')`.execute(server.database);
+      const accessFolder = await join({ access_id: signed.accessId });
+      expect(
+        await actingAs(agent.accountId, (database) =>
+          deleteAccess(database, { accountId: agent.accountId, accessId: signed.accessId }),
+        ),
+      ).toEqual({ deleted: true });
+      expect(await left(accessFolder.memberId)).toEqual({
+        member: 1,
+        link: 0,
+        former: 1,
+        rest: 0,
+        anonymous: [
+          { generation: 1, encryption_public_key: "access-encryption", signing_public_key: "access-signing" },
+        ],
+      });
+      expect(await rotations(accessFolder.folderId)).toBe(1);
+
+      // The owner going takes its folders, anonymous members and all.
+      expect(await deleteAccount(server, { accountId: owner.accountId })).toEqual({ deleted: true });
+      expect(await rows(sql`select id from ${table("folder_member_anonymous")}`)).toEqual([]);
     } finally {
       await testServer.close();
     }
