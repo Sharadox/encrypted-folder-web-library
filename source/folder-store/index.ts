@@ -229,8 +229,9 @@ export async function isRotating(database: Database, folderId: string): Promise<
 }
 
 /**
- * The folder's current key when a write under `generation` may happen: refused as a conflict during a rotation or
- * under any other generation, so nothing is written under a key a removed member had.
+ * The folder's current key when a write under `generation` may happen: refused with `rotation` while the folder waits
+ * for its next generation (a member removed or deleted), and as a conflict under any other generation, so nothing is
+ * written under a key a member who left had.
  *
  * @example
  * const key = await checkWritable(database, folderId, body.generation);
@@ -241,7 +242,8 @@ export async function checkWritable(
   generation: number,
 ): Promise<{ id: string; generation: number }> {
   const key = await readFolderKey(database, folderId);
-  if ((await isRotating(database, folderId)) || generation !== key.generation) throw new FolderRefusal("conflict");
+  if (await isRotating(database, folderId)) throw new FolderRefusal("rotation");
+  if (generation !== key.generation) throw new FolderRefusal("conflict");
   return key;
 }
 

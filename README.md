@@ -129,7 +129,7 @@ const context: FolderContext = {
   taken one is a conflict.
 - **Answers:** 200 with JSON; refusals `{ "error": reason }`: `invalid` 400 (a body of the wrong shape, checked
   before anything else), `unauthorized` 401, `forbidden` 403, `not-found` 404 (an id that can't exist is simply not
-  found), `method-not-allowed` 405, `conflict` 409, `default-exists` 409.
+  found), `method-not-allowed` 405, `conflict` 409, `default-exists` 409, `rotation` 409 (a write while the folder waits for its next generation).
 
 ## Tables
 

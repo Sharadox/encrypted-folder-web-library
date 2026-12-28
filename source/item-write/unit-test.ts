@@ -92,7 +92,10 @@ test("refuses a missing item, a stale generation, a write during a rotation and 
   expect((await api.request(reader, "/api/item/write", { itemId, generation: 1, version })).status).toBe(403);
   const memberId = await api.addMember(owner, folderId, leaving, { write: false, delete: false, share: false });
   await api.request(owner, "/api/folder/member/remove", { folderId, memberId });
-  expect((await api.request(owner, "/api/item/write", { itemId, generation: 1, version })).status).toBe(409);
+  expect(await api.request(owner, "/api/item/write", { itemId, generation: 1, version })).toEqual({
+    status: 409,
+    body: { error: "rotation" },
+  });
 });
 
 test("the product's readable hook checks, then writes the readable part in the new version's own transaction", async () => {

@@ -8,6 +8,7 @@ const STATUS: Record<FolderRefusalReason, number> = {
   "method-not-allowed": 405,
   conflict: 409,
   "default-exists": 409,
+  rotation: 409,
 };
 
 /**
