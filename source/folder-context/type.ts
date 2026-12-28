@@ -1,6 +1,7 @@
 import type { Kysely } from "kysely";
 import type { FolderDatabase } from "@sharadox/encrypted-folder-web-library/folder-database/type";
 import type { FolderRefusalReason } from "@sharadox/encrypted-folder-web-library/folder-refusal/type";
+import type { FolderAuthorization, FolderRouteWay } from "@sharadox/encrypted-folder-web-library/folder-route-way/type";
 
 /** Who calls: an account, or an artificial-intelligence Access, as the site resolved it from cookies or a token. */
 export interface FolderCaller {
@@ -39,6 +40,14 @@ export interface FolderContext {
    * identifier or id, or the caller may not see it (an Access of another account). Rate limiting is the site's.
    */
   readPublicKeys: (lookup: PublicKeyLookup, caller: FolderCaller) => Promise<PublicKeyRecord | null>;
+  /**
+   * May the caller do this Action's way (`FOLDER_ROUTE_WAY`)? The account system's answer (account-web-library's
+   * `may` for the caller's Access in the product's Application): asked once per request, after the caller, the path
+   * and the method, before anything is read; a refusal answers 403 `{ error: "forbidden", reason }` (`prohibition`
+   * for a Ban, `authentication` for a way that needs a fresh sign-in). Leave it out and only folder membership
+   * decides.
+   */
+  authorize?: (need: FolderRouteWay) => Promise<FolderAuthorization>;
   /** Who acts, for the audit columns: the caller's Application Account, set as `<schema>.actor` in each change. */
   actor?: { schema: string; applicationAccountId: string };
   /**

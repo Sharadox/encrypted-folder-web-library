@@ -4,6 +4,8 @@ import type {
   FolderQuery,
 } from "@sharadox/encrypted-folder-web-library/folder-context/type";
 import { FOLDER_API_PATH } from "@sharadox/encrypted-folder-web-library/folder-api-path";
+import { FOLDER_ROUTE_WAY } from "@sharadox/encrypted-folder-web-library/folder-route-way";
+import type { FolderRouteWay } from "@sharadox/encrypted-folder-web-library/folder-route-way/type";
 import { parseFolderQuery } from "@sharadox/encrypted-folder-web-library/folder-body-shape";
 import { listFolders } from "@sharadox/encrypted-folder-web-library/folder-list";
 import { createFolder } from "@sharadox/encrypted-folder-web-library/folder-create";
@@ -49,6 +51,14 @@ const CHANGE: Record<string, Change> = {
   [FOLDER_API_PATH["item-restore"]]: restoreItem,
 };
 
+/** Each path's Action and way, by path. */
+const ROUTE_WAY = new Map<string, FolderRouteWay>(
+  Object.entries(FOLDER_ROUTE_WAY).map(([route, need]) => [
+    FOLDER_API_PATH[route as keyof typeof FOLDER_ROUTE_WAY],
+    need,
+  ]),
+);
+
 const respond = (status: number, body: unknown, allow?: string) =>
   new Response(JSON.stringify(body), {
     status,
@@ -59,7 +69,8 @@ const respond = (status: number, body: unknown, allow?: string) =>
  * Answers any request of the folder API (`FOLDER_API_PATH`, but `public-key-read`, which is account-web-library's):
  * reads by `GET` with query parameters, changes by `POST` with a JSON body, every answer JSON and never cached. A
  * request without a caller is refused first (401), then an unknown path (404), a wrong method (405, with `Allow`)
- * and a body that isn't JSON (400). The site resolves the caller, keeps the request's size and rate within its
+ * and a body that isn't JSON (400); then the site's `authorize` (when given) for the route's Action and way
+ * (`FOLDER_ROUTE_WAY`), a refusal answering 403 with its reason. The site resolves the caller, keeps the request's size and rate within its
  * limits, and makes each route file one line.
  *
  * @example
@@ -74,6 +85,10 @@ export async function answerFolderApi(request: Request, context: FolderContext):
   if (!read && !change) return respond(404, { error: "not-found" });
   if (read && request.method !== "GET") return respond(405, { error: "method-not-allowed" }, "GET");
   if (change && request.method !== "POST") return respond(405, { error: "method-not-allowed" }, "POST");
+  if (context.authorize) {
+    const authorization = await context.authorize(ROUTE_WAY.get(path)!);
+    if (!authorization.allowed) return respond(403, { error: "forbidden", reason: authorization.reason });
+  }
   const invalid = () => respond(400, { error: "invalid" });
   let answer: FolderAnswer;
   if (read) {

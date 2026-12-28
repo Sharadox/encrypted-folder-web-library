@@ -2,6 +2,10 @@
 
 What changed in each version of `@sharadox/encrypted-folder-web-library`, newest first.
 
+## 0.5.0
+
+Authorization through the account system: FOLDER_ACTIONS, FOLDER_ROUTE_WAY and FolderContext.authorize, asked before every route, a refusal answering 403 with its reason.
+
 ## 0.4.0
 
 maintenance-answer: answerMaintenance(request, { database, secret, extra?, empty? }), the one daily maintenance route for every product: CRON_SECRET Bearer only (401 otherwise, nothing run), emptyTrash, then the product's extra work, answering { trashEmptied, extra? }; 500 maintenance-failed if extra throws; never cached.

@@ -212,7 +212,13 @@ Each takes `(context: FolderContext, input)` and answers `FolderAnswer` (`{ stat
 | `item-restore`         | `restoreItem`        | `POST /api/item/restore`         | `{ itemId }`                                                         |
 
 - `folder-api-answer`: `answerFolderApi(request, context)`: routes a Web `Request` to its handler and answers a
-  `Response` (JSON, `cache-control: no-store`).
+  `Response` (JSON, `cache-control: no-store`). With `context.authorize` it first asks the account system about the
+  route's Action and way (`FOLDER_ROUTE_WAY`): a refusal answers 403 `{ error: "forbidden", reason }` (`prohibition`
+  for a Ban, `authentication` for a way needing a fresh sign-in), before the body is read.
+- `folder-route-way`: `FOLDER_ACTIONS` (`folder`, `item`, `folder-member`), the Actions a product declares in every
+  way, and `FOLDER_ROUTE_WAY`, each route's `{ action, way }` (lists and reads `read`; makes `create`; rename, key
+  rotate, move, restore, member set and accept `write`; delete and member remove `delete`). Types `FolderAction`,
+  `FolderWay`, `FolderRouteWay`, `FolderAuthorization` in `folder-route-way/type`.
 - `folder-api-path`: `FOLDER_API_PATH`, every path of the API (end-to-end-encryption-web-library's own list).
 - `folder-api-type/type`: the wire types (`FolderEntry`, `MemberEntry`, `ItemEntry`, `ItemPage`, `FolderApiBody`…).
   They are end-to-end-encryption-web-library's `folder-api/type`, re-exported, so server and client never drift.
