@@ -2,6 +2,10 @@
 
 What changed in each version of `@sharadox/encrypted-folder-web-library`, newest first.
 
+## 0.6.0
+
+A member's deleted account or Access marks its folder for a new key in the database itself: writes wait until a member who may share sends the next generation.
+
 ## 0.5.0
 
 Authorization through the account system: FOLDER_ACTIONS, FOLDER_ROUTE_WAY and FolderContext.authorize, asked before every route, a refusal answering 403 with its reason.

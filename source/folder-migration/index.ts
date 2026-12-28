@@ -238,6 +238,39 @@ function orphanDeleteMigration(schema: string, accountTable: string, accessTable
 }
 
 /**
+ * The fourth migration: a member whose account or Access is deleted (not one removed already, whose removal rotated)
+ * had the folder key, so its folder is marked for a new generation (`folder_key_rotation`): writes are refused, and
+ * the folder list says `rotation`, until a member who may share sends it (`folder-key-rotate`). Any number of
+ * departures make one rotation; a folder going with its owner takes it.
+ */
+function memberDeleteRotationMigration(schema: string, accountTable: string, accessTable: string): string {
+  const member = (type: "account" | "access", table: string) => `
+      create or replace function folder_member_${type}_orphan_delete() returns trigger
+      language plpgsql set search_path = ${schema} as $$
+      declare
+        departed uuid;
+      begin
+        if not exists (select 1 from ${table} where id = old.${type}_id) then
+          select m.folder_id into departed from folder_member m
+            where m.id = old.folder_member_id
+              and not exists (select 1 from folder_member_former where folder_member_id = m.id)
+              and exists (select 1 from folder where id = m.folder_id);
+          delete from folder_member where id = old.folder_member_id
+            and not exists (select 1 from folder_member_account where folder_member_id = old.folder_member_id)
+            and not exists (select 1 from folder_member_access where folder_member_id = old.folder_member_id);
+          if departed is not null then
+            insert into folder_key_rotation (folder_id) values (departed) on conflict (folder_id) do nothing;
+          end if;
+        end if;
+        return null;
+      end $$;`;
+  return `
+      ${member("account", accountTable)}
+      ${member("access", accessTable)}
+`;
+}
+
+/**
  * The third migration: an account's default folder (the one a product opens first, Calendar's "Personal"), at most
  * one per account, kept by the database so two tabs making it at once leave one. The row names its owner account
  * itself, so the "one per account" rule is a plain unique index, and a foreign key to the folder's owner row keeps
@@ -294,5 +327,6 @@ export function createFolderMigrations({
     { name: "0001-folder", sql: folderMigration(schema, accountTable, accessTable, actorTable) },
     { name: "0002-orphan-delete", sql: orphanDeleteMigration(schema, accountTable, accessTable) },
     { name: "0003-folder-default", sql: folderDefaultMigration(schema) },
+    { name: "0004-member-delete-rotation", sql: memberDeleteRotationMigration(schema, accountTable, accessTable) },
   ];
 }

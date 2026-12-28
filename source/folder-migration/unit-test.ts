@@ -51,6 +51,7 @@ test("names the migration table, the migrations, and refuses names that aren't p
     "0001-folder",
     "0002-orphan-delete",
     "0003-folder-default",
+    "0004-member-delete-rotation",
   ]);
   expect(createFolderMigrations({ schema: "credentials" })[0]!.sql).toContain("set search_path = credentials");
   expect(() => createFolderMigrations({ schema: "calendar; drop" })).toThrow();
@@ -488,4 +489,51 @@ test("a default goes with its folder, and with its owner's account and everythin
   await memory.deleteAccount(gone.accountId);
   expect(await defaultOf(gone.folderId)).toEqual([]);
   expect(await memory.database.selectFrom("folder").select("id").where("id", "=", gone.folderId).execute()).toEqual([]);
+});
+
+test("a member's account or Access deleted marks its folder for a new key, once; a former one doesn't", async () => {
+  const owned = await folder();
+  const memberAccountId = await memory.createAccount();
+  const accessId = await memory.createAccess();
+  const formerAccountId = await memory.createAccount();
+  await inTransaction(async (transaction) => {
+    await transaction.insertInto("folder_key").values({ folder_id: owned.folderId, generation: 1 }).execute();
+    for (const [table, column, id] of [
+      ["folder_member_account", "account_id", memberAccountId],
+      ["folder_member_access", "access_id", accessId],
+      ["folder_member_account", "account_id", formerAccountId],
+    ] as const) {
+      const { id: memberId } = await transaction
+        .insertInto("folder_member")
+        .values({ folder_id: owned.folderId })
+        .returning("id")
+        .executeTakeFirstOrThrow();
+      await transaction
+        .insertInto(table)
+        .values({ folder_member_id: memberId, [column]: id } as never)
+        .execute();
+      if (id === formerAccountId)
+        await transaction.insertInto("folder_member_former").values({ folder_member_id: memberId }).execute();
+    }
+  });
+  const state = async () => {
+    const { rows } = await sql<Record<string, number>>`select
+      (select count(*)::integer from folder_key_rotation where folder_id = ${owned.folderId}) as rotation,
+      (select count(*)::integer from folder_member where folder_id = ${owned.folderId}) as member`.execute(
+      memory.database,
+    );
+    return rows[0];
+  };
+  expect(await state()).toEqual({ rotation: 0, member: 4 });
+  // A removed member already gave its place up (its removal rotated): its account going changes nothing.
+  await memory.deleteAccount(formerAccountId);
+  expect(await state()).toEqual({ rotation: 0, member: 3 });
+  await memory.deleteAccount(memberAccountId);
+  expect(await state()).toEqual({ rotation: 1, member: 2 });
+  // One rotation for any number of departures.
+  await memory.deleteAccess(accessId);
+  expect(await state()).toEqual({ rotation: 1, member: 1 });
+  // The owner going takes the folder and its rotation.
+  await memory.deleteAccount(owned.accountId);
+  expect(await state()).toEqual({ rotation: 0, member: 0 });
 });

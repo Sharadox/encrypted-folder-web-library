@@ -119,6 +119,10 @@ const context: FolderContext = {
 - **Removing a member** makes it former (kept, with its public keys, to check what it signed), deletes its wraps at
   once and starts a **rotation**: until the remover's client sends the next generation, with a wrap for every
   current member and the rewrapped key of every item (trash included), each exactly once, writes are refused.
+- **A member's account or Access deleted** (not one already removed) had the folder key too, so the database marks
+  the folder for a rotation itself (migration `0004-member-delete-rotation`): writes are refused and folder-list
+  says `rotation: true` until a member who may share sends the next generation (end-to-end-encryption-web-library's
+  `folderRotate`). Any number of departures make one rotation.
 - **Generations:** every write names the folder key's generation it encrypted under; any other one, or one during a
   rotation, is a conflict.
 - **Ids** of folders and items are UUIDv7s made in the client (the associated data needs them first): checked, and a
@@ -160,6 +164,9 @@ plain unique index on `account_id`, and a foreign key `(folder_id, account_id)` 
 pair) keeps the copy right: it can only name the folder's owner, and goes with the owner row (the folder deleted, the
 owner's account deleted, or the owner row replaced to pass the folder on). A trigger before an update of the owner
 row that changes it drops the default too.
+
+Migration `0004-member-delete-rotation` replaces the member orphan triggers: when a member's account or Access is
+deleted and the member wasn't former, the folder gets its `folder_key_rotation` row (once).
 
 ## API
 
