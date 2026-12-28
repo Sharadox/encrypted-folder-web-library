@@ -2,6 +2,10 @@
 
 What changed in each version of `@sharadox/encrypted-folder-web-library`, newest first.
 
+## 0.7.0
+
+A write while the folder waits for its next key is refused with its own reason, rotation (409), apart from a stale generation's conflict.
+
 ## 0.6.1
 
 end-to-end-encryption 0.5.0 (folderRotate), one copy with the products.

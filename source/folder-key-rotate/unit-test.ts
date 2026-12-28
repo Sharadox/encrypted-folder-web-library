@@ -41,7 +41,9 @@ const rotation = (folderId: string, members: string[], items: string[], generati
 
 test("the next generation covers every remaining member and every item; then writes are taken again", async () => {
   const { owner, stays, folderId, items, members } = await removed("covers");
-  expect((await api.request(owner, "/api/item/create", api.itemBody(owner, folderId))).status).toBe(409);
+  expect((await api.request(owner, "/api/item/create", api.itemBody(owner, folderId))).body).toEqual({
+    error: "rotation",
+  });
   expect(await rotateFolderKey(api.context(owner), rotation(folderId, members, items))).toEqual({
     status: 200,
     body: {},
@@ -62,7 +64,9 @@ test("the next generation covers every remaining member and every item; then wri
     deleted: true,
     version: { wrappedKey: `item-key-2-${items[1]}`, contentCiphertext: expect.any(String) },
   });
-  expect((await api.request(owner, "/api/item/create", api.itemBody(owner, folderId, 1))).status).toBe(409);
+  expect((await api.request(owner, "/api/item/create", api.itemBody(owner, folderId, 1))).body).toEqual({
+    error: "conflict",
+  });
   expect((await api.request(owner, "/api/item/create", api.itemBody(owner, folderId, 2))).status).toBe(200);
   expect((await api.request(owner, "/api/folder/key/rotate", rotation(folderId, members, items, 3))).status).toBe(409);
 });
@@ -110,7 +114,10 @@ test("a member's deleted account starts a rotation: writes wait, then the remain
   expect((await api.request(owner, "/api/folder/list")).body).toMatchObject({
     folders: [{ id: folderId, generation: 1, rotation: true }],
   });
-  expect((await api.request(owner, "/api/item/create", api.itemBody(owner, folderId))).status).toBe(409);
+  expect(await api.request(owner, "/api/item/create", api.itemBody(owner, folderId))).toEqual({
+    status: 409,
+    body: { error: "rotation" },
+  });
   const ownerMember = await api.memberId(owner, folderId, owner);
   expect(await rotateFolderKey(api.context(owner), rotation(folderId, [ownerMember], [item]))).toEqual({
     status: 200,
