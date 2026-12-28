@@ -16,6 +16,7 @@ import { signInByEmail } from "@sharadox/account-web-library/test-authentication
 import { asActor } from "@sharadox/account-web-library/actor";
 import { deleteAccount } from "@sharadox/account-web-library/account-delete";
 import { deleteAccess } from "@sharadox/account-web-library/access-delete";
+import { resetAccountSystem } from "@sharadox/account-web-library/account-system-reset";
 
 let memory: TestFolderDatabase;
 beforeAll(async () => {
@@ -800,3 +801,59 @@ test.each(["calendar", "credentials"])(
     }
   },
 );
+
+test("the account system's test-data reset still empties everything with both products' folders migrated", async () => {
+  const testServer = await createTestServer();
+  const { server } = testServer;
+  try {
+    for (const schema of ["calendar", "credentials"]) await migrateFolder(server.database as never, { schema });
+    const owner = await createTestAccount(server.database, "owner");
+    const people = [];
+    for (let index = 0; index < 5; index += 1) {
+      const person = await createTestAccount(server.database, `person-${index}`);
+      await sql`insert into account.account_key (account_id, generation, encryption_public_key, signing_public_key, private_key_ciphertext)
+        values (${person.accountId}, 1, ${`e-${index}`}, ${`s-${index}`}, 'x')`.execute(server.database);
+      people.push(person.accountId);
+    }
+    // In each product, a folder of the owner shared with every person, and a folder of a person shared with the owner.
+    for (const schema of ["calendar", "credentials"]) {
+      const table = (name: string) => sql.table(`${schema}.${name}`);
+      const folder = async (ownerId: string, members: string[]) => {
+        const folderId = fresh();
+        await server.database.transaction().execute(async (transaction) => {
+          await sql`insert into ${table("folder")} (id, metadata_ciphertext, metadata_signature, metadata_signing_public_key)
+            values (${folderId}, 'c', 's', 'k')`.execute(transaction);
+          await sql`insert into ${table("folder_owner")} (folder_id, account_id) values (${folderId}, ${ownerId})`.execute(
+            transaction,
+          );
+          for (const accountId of [ownerId, ...members]) {
+            const id = (
+              await sql<{
+                id: string;
+              }>`insert into ${table("folder_member")} (folder_id) values (${folderId}) returning id`.execute(
+                transaction,
+              )
+            ).rows[0]!.id;
+            await sql`insert into ${table("folder_member_account")} (folder_member_id, account_id)
+              values (${id}, ${accountId})`.execute(transaction);
+          }
+        });
+      };
+      await folder(owner.accountId, people);
+      await folder(people[0]!, [owner.accountId]);
+    }
+    expect(await resetAccountSystem(server)).toMatchObject({ reset: true });
+    for (const schema of ["calendar", "credentials"])
+      for (const name of ["folder", "folder_member", "folder_member_account", "folder_member_anonymous"])
+        expect(
+          (
+            await sql<{
+              count: number;
+            }>`select count(*)::integer as count from ${sql.table(`${schema}.${name}`)}`.execute(server.database)
+          ).rows[0]!.count,
+          `${schema}.${name}`,
+        ).toBe(0);
+  } finally {
+    await testServer.close();
+  }
+}, 120_000);
