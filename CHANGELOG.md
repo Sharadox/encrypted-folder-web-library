@@ -2,6 +2,10 @@
 
 What changed in each version of `@sharadox/encrypted-folder-web-library`, newest first.
 
+## 0.6.1
+
+end-to-end-encryption 0.5.0 (folderRotate), one copy with the products.
+
 ## 0.6.0
 
 A member's deleted account or Access marks its folder for a new key in the database itself: writes wait until a member who may share sends the next generation.
