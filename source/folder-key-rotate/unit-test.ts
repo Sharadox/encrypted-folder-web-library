@@ -99,3 +99,25 @@ test("refuses a rotation with nothing removed, the wrong generation, a member or
   ).toEqual(conflict);
   expect((await api.request(owner, "/api/folder/key/rotate", { folderId, generation: 2 })).status).toBe(400);
 });
+
+test("a member's deleted account starts a rotation: writes wait, then the remaining members take the next generation", async () => {
+  const owner = await api.addAccount("departed-owner");
+  const goes = await api.addAccount("departed-goes");
+  const folderId = await api.createFolder(owner);
+  await api.addMember(owner, folderId, goes, NONE);
+  const item = await api.createItem(owner, folderId);
+  await api.memory.deleteAccount(goes.id);
+  expect((await api.request(owner, "/api/folder/list")).body).toMatchObject({
+    folders: [{ id: folderId, generation: 1, rotation: true }],
+  });
+  expect((await api.request(owner, "/api/item/create", api.itemBody(owner, folderId))).status).toBe(409);
+  const ownerMember = await api.memberId(owner, folderId, owner);
+  expect(await rotateFolderKey(api.context(owner), rotation(folderId, [ownerMember], [item]))).toEqual({
+    status: 200,
+    body: {},
+  });
+  expect((await api.request(owner, "/api/folder/list")).body).toMatchObject({
+    folders: [{ id: folderId, generation: 2, rotation: false }],
+  });
+  expect((await api.request(owner, "/api/item/create", api.itemBody(owner, folderId, 2))).status).toBe(200);
+});
