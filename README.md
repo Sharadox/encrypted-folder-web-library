@@ -168,6 +168,12 @@ row that changes it drops the default too.
 Migration `0004-member-delete-rotation` replaces the member orphan triggers: when a member's account or Access is
 deleted and the member wasn't former, the folder gets its `folder_key_rotation` row (once).
 
+Migration `0005-member-delete-actor` writes those triggers again for the account site's real path: an account
+deleting itself acts as its own Application Account (account-web-library's `asActor`), which the same deletion
+removes, so the mark would name a gone actor and the whole deletion would be refused. A gone actor is set aside for
+the mark (a system job: no `created_by`) and put back after it; a living one (an account deleting one of its
+Accesses) still signs it. Products migrated with 0004 need 0005 before a member can delete their account.
+
 ## API
 
 Every module is imported by its path: `@sharadox/encrypted-folder-web-library/<module>`.

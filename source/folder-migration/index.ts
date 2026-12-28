@@ -242,13 +242,36 @@ function orphanDeleteMigration(schema: string, accountTable: string, accessTable
  * had the folder key, so its folder is marked for a new generation (`folder_key_rotation`): writes are refused, and
  * the folder list says `rotation`, until a member who may share sends it (`folder-key-rotate`). Any number of
  * departures make one rotation; a folder going with its owner takes it.
+ *
+ * The fifth migration (given `actorTable`) writes the same functions again for the account site's real path: an
+ * account deleting itself acts as its own Application Account (`asActor`), which the same deletion removes, so the
+ * audit trigger would name a gone actor in the mark's `created_by` and refuse the whole deletion. A gone actor is set
+ * aside for the mark (a system job, no `created_by`) and put back after it; a living one (an account deleting one of
+ * its Accesses) still signs the mark.
  */
-function memberDeleteRotationMigration(schema: string, accountTable: string, accessTable: string): string {
+function memberDeleteRotationMigration(
+  schema: string,
+  accountTable: string,
+  accessTable: string,
+  actorTable?: string,
+): string {
+  // From the fifth migration on, an actor that went in the same deletion (the account deleting itself, acting as its
+  // own Application Account) is set aside while the folder is marked, so the mark is a system job's.
+  const actorDeclare = actorTable
+    ? `\n        actor text := current_setting('${schema}.actor', true);\n        gone boolean;`
+    : "";
+  const insert = "insert into folder_key_rotation (folder_id) values (departed) on conflict (folder_id) do nothing;";
+  const mark = actorTable
+    ? `gone := nullif(actor, '') is not null and not exists (select 1 from ${actorTable} where id = actor::uuid);
+            if gone then perform set_config('${schema}.actor', '', true); end if;
+            ${insert}
+            if gone then perform set_config('${schema}.actor', actor, true); end if;`
+    : insert;
   const member = (type: "account" | "access", table: string) => `
       create or replace function folder_member_${type}_orphan_delete() returns trigger
       language plpgsql set search_path = ${schema} as $$
       declare
-        departed uuid;
+        departed uuid;${actorDeclare}
       begin
         if not exists (select 1 from ${table} where id = old.${type}_id) then
           select m.folder_id into departed from folder_member m
@@ -259,7 +282,7 @@ function memberDeleteRotationMigration(schema: string, accountTable: string, acc
             and not exists (select 1 from folder_member_account where folder_member_id = old.folder_member_id)
             and not exists (select 1 from folder_member_access where folder_member_id = old.folder_member_id);
           if departed is not null then
-            insert into folder_key_rotation (folder_id) values (departed) on conflict (folder_id) do nothing;
+            ${mark}
           end if;
         end if;
         return null;
@@ -328,5 +351,9 @@ export function createFolderMigrations({
     { name: "0002-orphan-delete", sql: orphanDeleteMigration(schema, accountTable, accessTable) },
     { name: "0003-folder-default", sql: folderDefaultMigration(schema) },
     { name: "0004-member-delete-rotation", sql: memberDeleteRotationMigration(schema, accountTable, accessTable) },
+    {
+      name: "0005-member-delete-actor",
+      sql: memberDeleteRotationMigration(schema, accountTable, accessTable, actorTable),
+    },
   ];
 }

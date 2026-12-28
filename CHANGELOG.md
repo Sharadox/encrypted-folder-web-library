@@ -2,6 +2,10 @@
 
 What changed in each version of `@sharadox/encrypted-folder-web-library`, newest first.
 
+## 0.7.1
+
+Migration 0005-member-delete-actor: a shared folder's member deleting its account (acting as its own Application Account, which the deletion removes) no longer fails on folder_key_rotation's created_by; the mark is then a system job's. Tested through account-web-library's real asActor and deleteAccount.
+
 ## 0.7.0
 
 A write while the folder waits for its next key is refused with its own reason, rotation (409), apart from a stale generation's conflict.
