@@ -174,6 +174,16 @@ removes, so the mark would name a gone actor and the whole deletion would be ref
 the mark (a system job: no `created_by`) and put back after it; a living one (an account deleting one of its
 Accesses) still signs it. Products migrated with 0004 need 0005 before a member can delete their account.
 
+Migration `0006-member-delete-anonymous` keeps a deleted account or Access as an **anonymous former member** in every
+folder it belonged to but its own (`folder_member_anonymous`): no account or Access link and nothing personal, only its
+latest public encryption and signing keys and their generation (1 for an Access), so the items and wraps it signed
+still verify. A trigger before the account's or Access's row goes (on the account system's `account` and `access`
+tables, one per product schema, named `<schema>_folder_member_anonymous_keep`) copies the keys from `accountKeyTable`
+(`account.account_key`) or `accessKeyTable` (`account.access_key`), marks a current member former and its folder for a
+new key, and deletes its wraps and permissions. folder-member-list gives it as `kind: "anonymous"`, `identifier: null`,
+`former: true`, with those keys. An account or Access without keys leaves no anonymous member. The public keys are
+**Not Encrypted**: they are public by nature, and kept only so the remaining items' signatures can be checked.
+
 ## API
 
 Every module is imported by its path: `@sharadox/encrypted-folder-web-library/<module>`.

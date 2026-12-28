@@ -32,9 +32,13 @@ export function listFolderMembers(
     if (!findCaller(members, caller)) throw new FolderRefusal("forbidden");
     const entries: MemberEntry[] = [];
     for (const member of members) {
-      const keys = await context.readPublicKeys({ kind: member.kind, id: member.referenceId }, caller);
-      if (!keys) throw new FolderRefusal("not-found");
       const { id, kind, permission, owner, invitation, former } = member;
+      if (kind === "anonymous") {
+        entries.push({ id, kind, identifier: null, ...member.publicKeys!, permission, owner, invitation, former });
+        continue;
+      }
+      const keys = await context.readPublicKeys({ kind, id: member.referenceId }, caller);
+      if (!keys) throw new FolderRefusal("not-found");
       entries.push({
         id,
         kind,

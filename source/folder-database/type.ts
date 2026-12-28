@@ -32,6 +32,12 @@ export interface FolderDatabase {
   folder_member_share: Link<"folder_member_id">;
   folder_member_invitation: Link<"folder_member_id">;
   folder_member_former: Link<"folder_member_id">;
+  /** A member whose account or Access was deleted: its public keys and their generation, nothing else. */
+  folder_member_anonymous: Link<"folder_member_id"> & {
+    generation: number;
+    encryption_public_key: string;
+    signing_public_key: string;
+  };
   folder_key_wrap: Audit & {
     id: Generated<string>;
     folder_key_id: string;

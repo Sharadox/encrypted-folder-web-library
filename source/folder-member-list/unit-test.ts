@@ -67,3 +67,30 @@ test("a member whose public keys can't be read makes the list not found", async 
   api.forgetPublicKeys(owner);
   expect((await api.request(owner, `/api/folder/member/list?folder=${folderId}`)).status).toBe(404);
 });
+
+test("a member whose account was deleted is listed as anonymous: its public keys only, no identifier", async () => {
+  const { sql } = await import("kysely");
+  const owner = await api.addAccount("anonymous-owner");
+  const friend = await api.addAccount("anonymous-friend");
+  const folderId = await api.createFolder(owner);
+  await api.addMember(owner, folderId, friend, { write: true, delete: false, share: false });
+  await sql`insert into account.account_key (account_id, generation, encryption_public_key, signing_public_key)
+    values (${friend.id}, 3, ${friend.encryptionPublicKey}, ${friend.signingPublicKey})`.execute(api.memory.database);
+  await api.memory.deleteAccount(friend.id);
+  expect((await listFolderMembers(api.context(owner), { folder: folderId })).body).toEqual({
+    members: [
+      expect.objectContaining({ kind: "account", identifier: "anonymous-owner", owner: true }),
+      {
+        id: expect.any(String),
+        kind: "anonymous",
+        identifier: null,
+        encryptionPublicKey: friend.encryptionPublicKey,
+        signingPublicKey: friend.signingPublicKey,
+        permission: { write: false, delete: false, share: false },
+        owner: false,
+        invitation: false,
+        former: true,
+      },
+    ],
+  });
+});
