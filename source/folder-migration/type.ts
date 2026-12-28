@@ -8,4 +8,8 @@ export interface FolderMigrationOptions {
   accessTable?: string;
   /** The table of whoever acts, which the audit columns reference (`account.application_account` by default). */
   actorTable?: string;
+  /** The accounts' public keys (`account.account_key` by default: account_id, generation, both public keys). */
+  accountKeyTable?: string;
+  /** The Accesses' public keys (`account.access_key` by default: access_id and both public keys). */
+  accessKeyTable?: string;
 }

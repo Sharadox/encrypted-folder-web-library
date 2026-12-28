@@ -137,6 +137,7 @@ export async function readMembers(database: Database, folderId: string): Promise
     .leftJoin("folder_member_share as s", "s.folder_member_id", "m.id")
     .leftJoin("folder_member_invitation as i", "i.folder_member_id", "m.id")
     .leftJoin("folder_member_former as f", "f.folder_member_id", "m.id")
+    .leftJoin("folder_member_anonymous as y", "y.folder_member_id", "m.id")
     .leftJoin("folder_owner as o", (join) =>
       join.onRef("o.folder_id", "=", "m.folder_id").onRef("o.account_id", "=", "a.account_id"),
     )
@@ -150,19 +151,33 @@ export async function readMembers(database: Database, folderId: string): Promise
       "i.id as invitation_id",
       "f.id as former_id",
       "o.id as owner_id",
+      "y.encryption_public_key as anonymous_encryption_public_key",
+      "y.signing_public_key as anonymous_signing_public_key",
     ])
     .where("m.folder_id", "=", folderId)
     .orderBy("m.id")
     .execute();
-  return rows.map((row) => ({
-    id: row.id,
-    kind: row.account_id ? "account" : "access",
-    referenceId: (row.account_id ?? row.access_id)!,
-    permission: { write: row.write_id !== null, delete: row.delete_id !== null, share: row.share_id !== null },
-    owner: row.owner_id !== null,
-    invitation: row.invitation_id !== null,
-    former: row.former_id !== null,
-  }));
+  return rows.map((row) => {
+    const stored = {
+      id: row.id,
+      permission: { write: row.write_id !== null, delete: row.delete_id !== null, share: row.share_id !== null },
+      owner: row.owner_id !== null,
+      invitation: row.invitation_id !== null,
+      former: row.former_id !== null,
+    };
+    // An anonymous member (its account or Access deleted) is known by its own id and carries its public keys.
+    if (row.anonymous_signing_public_key !== null)
+      return {
+        ...stored,
+        kind: "anonymous",
+        referenceId: row.id,
+        publicKeys: {
+          encryptionPublicKey: row.anonymous_encryption_public_key!,
+          signingPublicKey: row.anonymous_signing_public_key,
+        },
+      };
+    return { ...stored, kind: row.account_id ? "account" : "access", referenceId: (row.account_id ?? row.access_id)! };
+  });
 }
 
 /**

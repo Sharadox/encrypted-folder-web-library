@@ -25,6 +25,10 @@ export async function createTestFolderDatabase({
   await sql`create schema account;
     create table account.account (id uuid primary key default uuidv7());
     create table account.access (id uuid primary key default uuidv7());
+    create table account.account_key (account_id uuid not null references account.account (id) on delete cascade,
+      generation integer not null, encryption_public_key text not null, signing_public_key text not null);
+    create table account.access_key (access_id uuid not null unique references account.access (id) on delete cascade,
+      encryption_public_key text not null, signing_public_key text not null);
     create table account.application_account (id uuid primary key default uuidv7())`.execute(database);
   await migrateFolder(database, { schema });
   await sql`select set_config('search_path', ${`${schema}, public`}, false)`.execute(database);
