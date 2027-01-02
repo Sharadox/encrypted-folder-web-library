@@ -2,6 +2,10 @@
 
 What changed in each version of `@sharadox/encrypted-folder-web-library`, newest first.
 
+## 0.8.1
+
+Documentation from its JSDoc: documentation.json, llms.txt and a short README, written by documentation-generate; a shorter agent guide.
+
 ## 0.8.0
 
 Migration 0006-member-delete-anonymous: a deleted account or Access stays, in the folders it belonged to (not its own), an anonymous former member with only its public keys and their generation, so the items it signed still verify; folder-member-list gives it as kind anonymous with identifier null. New options accountKeyTable and accessKeyTable. end-to-end-encryption-web-library 0.6.

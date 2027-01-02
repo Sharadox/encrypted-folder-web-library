@@ -1,0 +1,1703 @@
+{
+  "name": "@sharadox/encrypted-folder-web-library",
+  "description": "Server side of end-to-end encrypted folders (calendars, vaults): the folder, member, key-wrap and item tables for any schema, and the folder API's route handlers with their permission checks. The server stores only ciphertext.",
+  "homepage": "https://sharadox.com/en/documentation/encrypted-folder-web-library",
+  "install": "pnpm add @sharadox/encrypted-folder-web-library",
+  "guide": "The server side of end-to-end encrypted folders (a calendar, a vault): the folder, member, key-wrap and item tables\nfor any schema, and the folder API's route handlers with their permission checks. The server never decrypts\nanything: it stores ciphertext, wraps and signatures, and decides who may write, delete and share. It serves both\nSharadox Calendar (schema `calendar`) and Sharadox Credentials (schema `credentials`), and any product built on\nfolders.\n\nThe client side (keys, encryption, signatures, the agent client `folder-client` and its in-memory reference server\n`test-folder-server`) is [`@sharadox/end-to-end-encryption-web-library`](https://github.com/Sharadox/end-to-end-encryption-web-library);\nthis library behaves exactly like that reference server, on Postgres. The design is the workspace plan\n[`plan/2026-12-26-privacy-encryption.md`](https://github.com/Sharadox/sharadox-tool/blob/development/plan/2026-12-26-privacy-encryption.md).\n\n## Setup in a product\n\n1. **Migrate** the product's schema as a deploy step: `await migrateFolder(database, { schema: \"calendar\" })`.\n2. **Give each request a context** (`FolderContext`): the database with the schema first in its search path, the\n   caller resolved from its cookies or Access token with account-web-library (`null` when there is none), a\n   `readPublicKeys` that answers account-web-library's public keys, and the caller's Application Account for the\n   audit columns. A product whose server must read part of an item (Calendar's event times, for reminders) adds a\n   `readable` hook (see Readable parts below).\n3. **One line per route**, for every path of `FOLDER_API_PATH` but `public-key-read` (account-web-library's):\n\n```ts\n// src/app/api/item/create/route.ts\nimport { answerFolderApi } from \"@sharadox/encrypted-folder-web-library/folder-api-answer\";\nimport { folderContext } from \"@sharadox/sharadox-calendar-web-library/folder-context\"; // the product's own\n\nexport const POST = async (request: Request) => answerFolderApi(request, await folderContext(request));\n```\n\n4. **Rate limiting and request size are the site's**: put the routes behind protection-web-library's limits (per\n   caller and per address) and a body limit that allows `CONTENT_MAXIMUM_LENGTH` (about 1.4 MB of text).\n5. **Empty the trash daily**: `await emptyTrash(database)` deletes items in the trash for 30 days.\n\n## Readable parts (not encrypted)\n\nSome products must read a little of an item on the server: Sharadox Calendar sends reminders, so it keeps each\nevent's times readable (marked **Not Encrypted** in its interface, with the reason). The client sends them beside\nthe ciphertext as `readable` (any JSON value, at most `READABLE_MAXIMUM_LENGTH`, 16 KiB of JSON in UTF-8) on\n`item-create` and `item-write`, and the product stores them in its own table through `FolderContext.readable`:\n\n```ts\nconst context: FolderContext = {\n  // …database, identity, readPublicKeys, actor…\n  readable: {\n    check: (value) => isEventTime(value), // false: the whole change is refused as invalid (400)\n    write: async (transaction, itemId, value) => {\n      await transaction\n        .withTables<{ event_time: EventTimeTable }>()\n        .insertInto(\"event_time\")\n        .values({ item_id: itemId, ...toColumns(value) })\n        .onConflict((conflict) => conflict.column(\"item_id\").doUpdateSet(toColumns(value)))\n        .execute();\n    },\n    read: async (database, itemIds) => {\n      const rows = await database\n        .withTables<{ event_time: EventTimeTable }>()\n        .selectFrom(\"event_time\")\n        .selectAll()\n        .where(\"item_id\", \"in\", itemIds)\n        .execute();\n      return new Map(rows.map((row) => [row.item_id, fromColumns(row)]));\n    },\n  },\n};\n```\n\n- Both run inside the item's own transaction, after the permission checks: `check` before anything is written,\n  `write` after the item's rows. A refusal or a throw rolls the item back too, so an item never exists without its\n  readable part (two separate calls could half-fail).\n- `read(database, itemIds)` gives them back: `item-list` and `item-read` call it once per request (one page, one\n  item), after the permission checks, and each entry carries its value as `readable`, left out when the map has\n  nothing for it (or there is no hook). `readable-attach`'s `attachReadable(context, entries)` does it for a\n  product's own routes.\n- A body without `readable` never calls the hook (an `item-write` without it leaves the stored readable part as it\n  was); a body with `readable` on a context without the hook is refused as `invalid` (400). An unauthorized,\n  forbidden or missing-folder request never reaches the hook.\n- `item-move`, `item-delete`, `item-restore` and `trash-empty` don't call it: the product's table follows the item\n  by its foreign key (`item_id uuid references item (id) on delete cascade`), so a purged item takes its readable\n  part with it. Sharadox Credentials has no hook: everything of its items is encrypted.\n\n## Identities\n\n- The caller (`FolderCaller`) is `{ kind: \"account\" | \"access\", identifier, ownerAccountId }`: `identifier` is what\n  the wire and the client's associated data use (an account's Identifier, an artificial-intelligence Access's id),\n  `ownerAccountId` the account it is or belongs to. The tables store the account's id\n  (`folder_member_account.account_id`) or the Access's (`folder_member_access.access_id`), so the stored id of a\n  caller is `ownerAccountId` for an account and `identifier` for an Access.\n- `readPublicKeys(lookup, caller)` takes `{ kind, identifier }` (adding a member, making a folder) or `{ kind, id }`\n  (listing members) and answers `{ id, identifier, encryptionPublicKey, signingPublicKey }`, or `null` when nobody\n  has it or the caller may not see it (an Access of another account).\n\n## Rules (the reference server's)\n\n- **Reading** is holding the key: any member who accepted reads items; any current member, invited or not, lists\n  the members. **Write** creates and changes items; **delete** puts them in the trash and back; **share** adds,\n  sets and removes members, renames the folder and rotates its key. The **owner** (the account that made the folder,\n  or the owner account of the Access that made it) has all four, can't be removed or changed, and alone deletes the\n  folder.\n- **One default folder per account:** `folder-create` with `default: true` also makes the folder its owner account's\n  default (the one a product opens first, Calendar's \"Personal\"), in the same transaction. At most one per account,\n  kept by a unique index, never a read first, so two tabs making it at once leave one; the other is refused as\n  `default-exists` (409) and nothing of it is written. `folder-list` marks the caller's own default with\n  `default: true` (its owner account and that account's Accesses see it; other members see `false`), so a client\n  refused with `default-exists` finds the one there is. A deleted default folder makes room for a new one; a folder\n  passed to another owner drops its default (the old owner's, while the new one may have their own).\n- **Invitations:** a new member sees the folder (`invitation: true`) and accepts before reading.\n- **Removing a member** makes it former (kept, with its public keys, to check what it signed), deletes its wraps at\n  once and starts a **rotation**: until the remover's client sends the next generation, with a wrap for every\n  current member and the rewrapped key of every item (trash included), each exactly once, writes are refused.\n- **A member's account or Access deleted** (not one already removed) had the folder key too, so the database marks\n  the folder for a rotation itself (migration `0004-member-delete-rotation`): writes are refused and folder-list\n  says `rotation: true` until a member who may share sends the next generation (end-to-end-encryption-web-library's\n  `folderRotate`). Any number of departures make one rotation.\n- **Generations:** every write names the folder key's generation it encrypted under; any other one, or one during a\n  rotation, is a conflict.\n- **Ids** of folders and items are UUIDv7s made in the client (the associated data needs them first): checked, and a\n  taken one is a conflict.\n- **Answers:** 200 with JSON; refusals `{ \"error\": reason }`: `invalid` 400 (a body of the wrong shape, checked\n  before anything else), `unauthorized` 401, `forbidden` 403, `not-found` 404 (an id that can't exist is simply not\n  found), `method-not-allowed` 405, `conflict` 409, `default-exists` 409, `rotation` 409 (a write while the folder waits for its next generation).\n\n## Tables\n\nIn the product's schema, by the workspace's Database rules (singular names, UUIDv7 ids, a table per type, presence\ntables, the audit columns referencing `account.application_account`):\n\n| Table                                              | Columns (besides id and audit)                                                                                                                         |\n| -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |\n| `folder`                                           | `metadata_ciphertext`, `metadata_signature`, `metadata_signing_public_key`                                                                             |\n| `folder_owner`                                     | `folder_id` (unique), `account_id`: exactly one per folder; the folder goes with the owner's account                                                   |\n| `folder_key`                                       | `folder_id`, `generation` (unique pair; the newest is current)                                                                                         |\n| `folder_key_rotation`                              | `folder_id` (unique): presence, a rotation pending                                                                                                     |\n| `folder_member`                                    | `folder_id`                                                                                                                                            |\n| `folder_member_account`, `folder_member_access`    | `folder_member_id` (unique), `account_id` / `access_id`: exactly one, the member going with it                                                         |\n| `folder_member_write`, `_delete`, `_share`         | `folder_member_id` (unique): presence, the permission                                                                                                  |\n| `folder_member_invitation`, `folder_member_former` | `folder_member_id` (unique): presence                                                                                                                  |\n| `folder_key_wrap`                                  | `folder_key_id`, `folder_member_id` (unique pair), `wrapped_key`, `signature`, `signing_public_key`                                                    |\n| `item`                                             | `folder_id`                                                                                                                                            |\n| `item_version`                                     | `item_id`, `folder_key_id`, `number` (unique per item; the highest is current), `wrapped_key`, `content_ciphertext`, `signature`, `signing_public_key` |\n| `item_deleted`                                     | `item_id` (unique): presence, in the trash                                                                                                             |\n| `folder_default`                                   | `folder_id` (unique), `account_id` (unique): presence, the owner account's default folder, at most one per account                                     |\n\nWhen an account or an Access is deleted (the account system deleting an account, or a test data reset), its folders\ngo with it, and everything under them (keys, wraps, members, items, versions); its memberships in other folders go\ntoo, the folders staying. Migration `0002-orphan-delete` does it at once, in the statement that deleted the account\nor Access, so the commit's exactly-one checks find nothing without an owner or a type, even when the same transaction\nchanged those rows first. An owner or a member's type deleted on purpose, its account still there, can still be\nswitched inside one transaction (the checks wait for the commit).\n\nMigration `0003-folder-default` adds `folder_default`. It names the owner account itself, so \"one per account\" is a\nplain unique index on `account_id`, and a foreign key `(folder_id, account_id)` to `folder_owner` (made unique on that\npair) keeps the copy right: it can only name the folder's owner, and goes with the owner row (the folder deleted, the\nowner's account deleted, or the owner row replaced to pass the folder on). A trigger before an update of the owner\nrow that changes it drops the default too.\n\nMigration `0004-member-delete-rotation` replaces the member orphan triggers: when a member's account or Access is\ndeleted and the member wasn't former, the folder gets its `folder_key_rotation` row (once).\n\nMigration `0005-member-delete-actor` writes those triggers again for the account site's real path: an account\ndeleting itself acts as its own Application Account (account-web-library's `asActor`), which the same deletion\nremoves, so the mark would name a gone actor and the whole deletion would be refused. A gone actor is set aside for\nthe mark (a system job: no `created_by`) and put back after it; a living one (an account deleting one of its\nAccesses) still signs it. Products migrated with 0004 need 0005 before a member can delete their account.\n\nMigration `0006-member-delete-anonymous` keeps a deleted account or Access as an **anonymous former member** in every\nfolder it belonged to but its own (`folder_member_anonymous`): no account or Access link and nothing personal, only its\nlatest public encryption and signing keys and their generation (1 for an Access), so the items and wraps it signed\nstill verify. A trigger before the account's or Access's row goes (on the account system's `account` and `access`\ntables, one per product schema, named `<schema>_folder_member_anonymous_keep`) copies the keys from `accountKeyTable`\n(`account.account_key`) or `accessKeyTable` (`account.access_key`), marks a current member former and its folder for a\nnew key, and deletes its wraps and permissions. folder-member-list gives it as `kind: \"anonymous\"`, `identifier: null`,\n`former: true`, with those keys. An account or Access without keys leaves no anonymous member. The public keys are\n**Not Encrypted**: they are public by nature, and kept only so the remaining items' signatures can be checked.\n\n## API\n\nEvery module is imported by its path: `@sharadox/encrypted-folder-web-library/<module>`.\n\n### Database\n\n- `folder-migration`: `createFolderMigrations({ schema, accountTable?, accessTable?, actorTable? })` (forward-only,\n  checksummed migrations for database-web-library's `migrate`), `FOLDER_MIGRATION_TABLE` (`folder_migration`),\n  `FOLDER_TABLES`, `KEY_MAXIMUM_LENGTH` (1 024), `METADATA_MAXIMUM_LENGTH` (65 536), `CONTENT_MAXIMUM_LENGTH`\n  (1 400 000).\n- `folder-migrate`: `migrateFolder(database, options)`: runs them in the schema (made when missing) on one\n  connection, restoring its search path; answers the names applied.\n- `folder-database/type`: `FolderDatabase`, the tables for Kysely.\n- `trash-empty`: `emptyTrash(database, { now? })`, `TRASH_DAYS` (30).\n- `maintenance-answer`: `answerMaintenance(request, { database, secret, extra?, empty? })`, a product's daily\n  `GET /api/maintenance` for Vercel's cron: only `Authorization: Bearer <secret>` passes (SHA-256 digests compared in\n  constant time; no secret, a wrong token or no header answer 401 `{ error: \"unauthorized\" }` and nothing runs); then\n  `emptyTrash`, then the product's `extra(database)`, answering `{ trashEmptied }` plus `extra: <its result>` when there\n  is a hook; a throwing `extra` answers 500 `{ error: \"maintenance-failed\", trashEmptied }` without the error. Always\n  `cache-control: no-store`.\n  ```ts\n  export const GET = async (request: Request) =>\n    answerMaintenance(request, { database: (await runtime()).folderDatabase, secret: process.env.CRON_SECRET });\n  ```\n\n### Handlers\n\nEach takes `(context: FolderContext, input)` and answers `FolderAnswer` (`{ status, body }`); reads take the query\n(`FolderQuery`), changes the parsed JSON body (checked here).\n\n| Module                 | Function             | Route                            | Input                                                                |\n| ---------------------- | -------------------- | -------------------------------- | -------------------------------------------------------------------- |\n| `folder-list`          | `listFolders`        | `GET /api/folder/list`           | none                                                                 |\n| `folder-create`        | `createFolder`       | `POST /api/folder/create`        | `{ id, metadata, wraps, default? }`                                  |\n| `folder-rename`        | `renameFolder`       | `POST /api/folder/rename`        | `{ folderId, metadata }`                                             |\n| `folder-delete`        | `deleteFolder`       | `POST /api/folder/delete`        | `{ folderId }`                                                       |\n| `folder-member-list`   | `listFolderMembers`  | `GET /api/folder/member/list`    | `?folder=`                                                           |\n| `folder-member-add`    | `addFolderMember`    | `POST /api/folder/member/add`    | `{ folderId, member, permission, wrappedKey, signature }`            |\n| `folder-member-accept` | `acceptFolderMember` | `POST /api/folder/member/accept` | `{ folderId }`                                                       |\n| `folder-member-set`    | `setFolderMember`    | `POST /api/folder/member/set`    | `{ folderId, memberId, permission }`                                 |\n| `folder-member-remove` | `removeFolderMember` | `POST /api/folder/member/remove` | `{ folderId, memberId }`, answers `{ generation }`                   |\n| `folder-key-rotate`    | `rotateFolderKey`    | `POST /api/folder/key/rotate`    | `{ folderId, generation, metadata, wraps, items }`                   |\n| `item-list`            | `listItems`          | `GET /api/item/list`             | `?folder=&cursor=&limit=` (keyset, at most 100, `ITEM_PAGE_MAXIMUM`) |\n| `item-read`            | `readItem`           | `GET /api/item/read`             | `?item=`                                                             |\n| `item-create`          | `createItem`         | `POST /api/item/create`          | `{ id, folderId, generation, version, readable? }`                   |\n| `item-write`           | `writeItem`          | `POST /api/item/write`           | `{ itemId, generation, version, readable? }`                         |\n| `item-move`            | `moveItem`           | `POST /api/item/move`            | `{ itemId, folderId, generation, wrappedKey }`                       |\n| `item-delete`          | `deleteItem`         | `POST /api/item/delete`          | `{ itemId }`                                                         |\n| `item-restore`         | `restoreItem`        | `POST /api/item/restore`         | `{ itemId }`                                                         |\n\n- `folder-api-answer`: `answerFolderApi(request, context)`: routes a Web `Request` to its handler and answers a\n  `Response` (JSON, `cache-control: no-store`). With `context.authorize` it first asks the account system about the\n  route's Action and way (`FOLDER_ROUTE_WAY`): a refusal answers 403 `{ error: \"forbidden\", reason }` (`prohibition`\n  for a Ban, `authentication` for a way needing a fresh sign-in), before the body is read.\n- `folder-route-way`: `FOLDER_ACTIONS` (`folder`, `item`, `folder-member`), the Actions a product declares in every\n  way, and `FOLDER_ROUTE_WAY`, each route's `{ action, way }` (lists and reads `read`; makes `create`; rename, key\n  rotate, move, restore, member set and accept `write`; delete and member remove `delete`). Types `FolderAction`,\n  `FolderWay`, `FolderRouteWay`, `FolderAuthorization` in `folder-route-way/type`.\n- `folder-api-path`: `FOLDER_API_PATH`, every path of the API (end-to-end-encryption-web-library's own list).\n- `folder-api-type/type`: the wire types (`FolderEntry`, `MemberEntry`, `ItemEntry`, `ItemPage`, `FolderApiBody`…).\n  They are end-to-end-encryption-web-library's `folder-api/type`, re-exported, so server and client never drift.\n- `folder-context/type`: `FolderContext`, `FolderCaller`, `PublicKeyLookup`, `PublicKeyRecord`, `FolderAnswer`,\n  `FolderQuery`, `FolderReadableHook` (`check(readable)`, `write(transaction, itemId, readable)`,\n  `read(database, itemIds)`).\n- `folder-refusal`: `FolderRefusal` (a reason and its status); `folder-refusal/type`: `FolderRefusalReason`.\n- `folder-answer`: `answerFolder(work)`, how every handler answers.\n- `folder-body-shape`: `parseFolderBody(change, input)`, `parseFolderQuery(parameters)`, `READABLE_MAXIMUM_LENGTH`\n  (16 384 bytes).\n- `readable-prepare`: `prepareReadable(context, body)`: an item change's readable part as two steps (`check()`,\n  `write(transaction, itemId)`), for a product's own item routes.\n- `readable-attach`: `attachReadable(context, entries)`: the entries with their readable parts, one `read` for all.\n- `folder-store`: the queries the handlers share (`lockFolder`, `lockItem`, `readMembers`, `checkMember`,\n  `checkWritable`, `readItemEntries`, `changeInTransaction`…), for a product that adds its own routes on folders.\n- `uuid-version-7-check`: `isUuidVersion7(value)`.\n\n### Testing\n\n- `test-folder-database`: `createTestFolderDatabase({ schema? })`: PGlite with the tables and stand-ins for the\n  account system's (`createAccount`, `createAccess`, `createActor`, `deleteAccount`, `deleteAccess`).\n- `test-folder-api`: `createTestFolderApi({ schema? })`: the API over it, with accounts and Accesses whose keys are\n  opaque texts, `request(user, path, body?)`, and helpers (`createFolder`, `addMember`, `createItem`, `itemBody`,\n  `metadata`, `version`, `newId`…) for HTTP-level tests of a product's routes.\n\n## Example\n\n```ts\nimport { createTestFolderApi } from \"@sharadox/encrypted-folder-web-library/test-folder-api\";\n\nconst api = await createTestFolderApi({ schema: \"credentials\" });\nconst ana = await api.addAccount(\"ana\");\nconst folderId = await api.createFolder(ana);\nconst itemId = await api.createItem(ana, folderId, \"login\");\n(await api.request(ana, `/api/item/read?item=${itemId}`)).body; // { id, folderId, generation: 1, version, deleted: false }\nawait api.close();\n```",
+  "modules": [
+    {
+      "name": "folder-answer",
+      "summary": "",
+      "exports": [
+        {
+          "name": "answerFolder",
+          "kind": "function",
+          "import": "@sharadox/encrypted-folder-web-library/folder-answer",
+          "signatures": ["answerFolder(work: () => Promise<Body>): Promise<FolderAnswer<Body>>"],
+          "summary": "Runs a handler's work and answers it: its result with status 200, a `FolderRefusal` as its status and reason, and\na unique key taken meanwhile (two requests making the same id at once) as a conflict. Anything else is a fault and\nis thrown on.",
+          "examples": ["return answerFolder(async () => ({ id }));"],
+          "members": [],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "folder-api-answer",
+      "summary": "",
+      "exports": [
+        {
+          "name": "answerFolderApi",
+          "kind": "function",
+          "import": "@sharadox/encrypted-folder-web-library/folder-api-answer",
+          "signatures": ["answerFolderApi(request: Request, context: FolderContext): Promise<Response>"],
+          "summary": "Answers any request of the folder API (`FOLDER_API_PATH`, but `public-key-read`, which is account-web-library's):\nreads by `GET` with query parameters, changes by `POST` with a JSON body, every answer JSON and never cached. A\nrequest without a caller is refused first (401), then an unknown path (404), a wrong method (405, with `Allow`)\nand a body that isn't JSON (400); then the site's `authorize` (when given) for the route's Action and way\n(`FOLDER_ROUTE_WAY`), a refusal answering 403 with its reason. The site resolves the caller, keeps the request's size and rate within its\nlimits, and makes each route file one line.",
+          "examples": [
+            "// src/app/api/item/create/route.ts (and the same line in every route of the folder API)\nexport const POST = (request: Request) => answerFolderApi(request, await folderContext(request));"
+          ],
+          "members": [],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "folder-body-shape",
+      "summary": "",
+      "exports": [
+        {
+          "name": "READABLE_MAXIMUM_LENGTH",
+          "kind": "constant",
+          "import": "@sharadox/encrypted-folder-web-library/folder-body-shape",
+          "signatures": ["READABLE_MAXIMUM_LENGTH: 16384"],
+          "summary": "The largest readable part an item's create or write takes: its JSON, in UTF-8 bytes. 16 KiB holds an event's times,\ntime zone, repetition and reminders many times over, and keeps the readable part from becoming a way to store\nplaintext by the back door.",
+          "examples": ["new TextEncoder().encode(JSON.stringify(readable)).length <= READABLE_MAXIMUM_LENGTH;"],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "parseFolderBody",
+          "kind": "function",
+          "import": "@sharadox/encrypted-folder-web-library/folder-body-shape",
+          "signatures": ["parseFolderBody(change: Change, input: unknown): FolderApiBody[Change]"],
+          "summary": "Checks a change's JSON body against its shape (ciphertexts, wraps and signatures as wire texts within their sizes,\nUUIDv7 ids for what the client makes, whole positive generations, an item's optional readable part as JSON of at\nmost `READABLE_MAXIMUM_LENGTH` bytes) and answers it typed; anything else is refused\nas `invalid` (400) before anything is read.",
+          "examples": ["const { folderId, metadata } = parseFolderBody(\"folder-rename\", input);"],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "parseFolderQuery",
+          "kind": "function",
+          "import": "@sharadox/encrypted-folder-web-library/folder-body-shape",
+          "signatures": ["parseFolderQuery(parameters: URLSearchParams): Record<string, string>"],
+          "summary": "A read's query parameters as plain texts; a parameter given twice is refused as `invalid`.",
+          "examples": ["parseFolderQuery(new URL(request.url).searchParams); // { folder: \"…\", limit: \"50\" }"],
+          "members": [],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "folder-context",
+      "summary": "",
+      "exports": [
+        {
+          "name": "FolderCaller",
+          "kind": "interface",
+          "import": "@sharadox/encrypted-folder-web-library/folder-context/type",
+          "signatures": ["interface FolderCaller"],
+          "summary": "Who calls: an account, or an artificial-intelligence Access, as the site resolved it from cookies or a token.",
+          "examples": [],
+          "members": [
+            {
+              "name": "kind",
+              "type": "\"account\" | \"access\"",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "identifier",
+              "type": "string",
+              "optional": false,
+              "summary": "The identifier the folder API's wire uses for it (and the client puts in its associated data): an account's\nIdentifier, an Access's id.",
+              "default": ""
+            },
+            {
+              "name": "ownerAccountId",
+              "type": "string",
+              "optional": false,
+              "summary": "The account it is (an account) or belongs to (an Access): the owner of the folders it makes.",
+              "default": ""
+            }
+          ],
+          "deprecated": null
+        },
+        {
+          "name": "PublicKeyLookup",
+          "kind": "type",
+          "import": "@sharadox/encrypted-folder-web-library/folder-context/type",
+          "signatures": [
+            "type PublicKeyLookup = { kind: \"account\" | \"access\"; identifier: string } | { kind: \"account\" | \"access\"; id: string }"
+          ],
+          "summary": "Whose public keys to read: by the identifier on the wire, or by the account's or Access's id stored here.",
+          "examples": [],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "PublicKeyRecord",
+          "kind": "interface",
+          "import": "@sharadox/encrypted-folder-web-library/folder-context/type",
+          "signatures": ["interface PublicKeyRecord"],
+          "summary": "An account's or an Access's current public keys, with both its ids.",
+          "examples": [],
+          "members": [
+            {
+              "name": "id",
+              "type": "string",
+              "optional": false,
+              "summary": "The account's or Access's id (`account.account.id`, `account.access.id`).",
+              "default": ""
+            },
+            {
+              "name": "identifier",
+              "type": "string",
+              "optional": false,
+              "summary": "Its identifier on the wire (an account's Identifier, an Access's id).",
+              "default": ""
+            },
+            {
+              "name": "encryptionPublicKey",
+              "type": "string",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "signingPublicKey",
+              "type": "string",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            }
+          ],
+          "deprecated": null
+        },
+        {
+          "name": "FolderContext",
+          "kind": "interface",
+          "import": "@sharadox/encrypted-folder-web-library/folder-context/type",
+          "signatures": ["interface FolderContext"],
+          "summary": "What every handler of the folder API needs from the site.",
+          "examples": [],
+          "members": [
+            {
+              "name": "database",
+              "type": "Kysely<FolderDatabase>",
+              "optional": false,
+              "summary": "The database, with the product's schema (`calendar`, `credentials`) first in its search path.",
+              "default": ""
+            },
+            {
+              "name": "identity",
+              "type": "FolderCaller | null",
+              "optional": false,
+              "summary": "The caller, or null when the request carries no valid session or token (every handler then answers 401).",
+              "default": ""
+            },
+            {
+              "name": "readPublicKeys",
+              "type": "(lookup: PublicKeyLookup, caller: FolderCaller) => Promise<PublicKeyRecord | null>",
+              "optional": false,
+              "summary": "Reads public keys (account-web-library's `readAccountPublicKey`, `readAccessKey`…): null when nobody has that\nidentifier or id, or the caller may not see it (an Access of another account). Rate limiting is the site's.",
+              "default": ""
+            },
+            {
+              "name": "authorize",
+              "type": "(need: FolderRouteWay) => Promise<FolderAuthorization>",
+              "optional": true,
+              "summary": "May the caller do this Action's way (`FOLDER_ROUTE_WAY`)? The account system's answer (account-web-library's\n`may` for the caller's Access in the product's Application): asked once per request, after the caller, the path\nand the method, before anything is read; a refusal answers 403 `{ error: \"forbidden\", reason }` (`prohibition`\nfor a Ban, `authentication` for a way that needs a fresh sign-in). Leave it out and only folder membership\ndecides.",
+              "default": ""
+            },
+            {
+              "name": "actor",
+              "type": "{ schema: string; applicationAccountId: string }",
+              "optional": true,
+              "summary": "Who acts, for the audit columns: the caller's Application Account, set as `<schema>.actor` in each change.",
+              "default": ""
+            },
+            {
+              "name": "readable",
+              "type": "FolderReadableHook",
+              "optional": true,
+              "summary": "The product's readable part of an item: what its server must read, stored NOT encrypted in its own table\n(Sharadox Calendar's event times, for reminders), in the same transaction as the item's create or write, so the\ntwo never half-fail, and given back by `item-list` and `item-read` as each entry's `readable`. Leave it out (Credentials) and a body carrying `readable` is refused as `invalid`.\n`item-move`, `item-delete` and `item-restore` never call it: the product's table follows the item by its foreign\nkey (`references item (id) on delete cascade`), and a deleted item's readable part stays until it is purged.",
+              "default": ""
+            }
+          ],
+          "deprecated": null
+        },
+        {
+          "name": "FolderReadableHook",
+          "kind": "interface",
+          "import": "@sharadox/encrypted-folder-web-library/folder-context/type",
+          "signatures": ["interface FolderReadableHook"],
+          "summary": "How a product stores an item's readable part (see `FolderContext.readable`).",
+          "examples": [
+            "const readable: FolderReadableHook = {\n  check: (value) => isEventTime(value),\n  write: async (transaction, itemId, value) => {\n    await transaction.withTables<{ event_time: EventTimeTable }>().insertInto(\"event_time\")\n      .values({ item_id: itemId, ...toColumns(value) })\n      .onConflict((conflict) => conflict.column(\"item_id\").doUpdateSet(toColumns(value)))\n      .execute();\n  },\n  read: async (database, itemIds) => {\n    const rows = await database.withTables<{ event_time: EventTimeTable }>().selectFrom(\"event_time\")\n      .selectAll().where(\"item_id\", \"in\", itemIds).execute();\n    return new Map(rows.map((row) => [row.item_id, fromColumns(row)]));\n  },\n};"
+          ],
+          "members": [
+            {
+              "name": "check",
+              "type": "(readable: unknown): boolean",
+              "optional": false,
+              "summary": "Whether the value (any JSON, at most `READABLE_MAXIMUM_LENGTH` bytes) is what the product takes: false refuses\nthe whole change as `invalid`. Called after the permission checks, before anything is written.",
+              "default": ""
+            },
+            {
+              "name": "write",
+              "type": "(transaction: Kysely<FolderDatabase>, itemId: string, readable: unknown): Promise<void>",
+              "optional": false,
+              "summary": "Stores the value for `itemId`, with `transaction` (the item's own, its audit actor set): a throw rolls the item\nback too. Called after the item's rows are written; on an `item-write`, it replaces what the item had.",
+              "default": ""
+            },
+            {
+              "name": "read",
+              "type": "(database: Kysely<FolderDatabase>, itemIds: string[]): Promise<Map<string, unknown>>",
+              "optional": false,
+              "summary": "The readable parts of `itemIds` (the items of one `item-list` page or one `item-read`), by item id: called once\nper request, after the permission checks, never for an empty list. An item missing from the map answers without\n`readable`.",
+              "default": ""
+            }
+          ],
+          "deprecated": null
+        },
+        {
+          "name": "FolderAnswer",
+          "kind": "type",
+          "import": "@sharadox/encrypted-folder-web-library/folder-context/type",
+          "signatures": [
+            "type FolderAnswer = { status: 200; body: Body } | { status: 400 | 401 | 403 | 404 | 405 | 409; body: { error: FolderRefusalReason } }"
+          ],
+          "summary": "A handler's answer: its JSON body and HTTP status.",
+          "examples": [],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "FolderQuery",
+          "kind": "type",
+          "import": "@sharadox/encrypted-folder-web-library/folder-context/type",
+          "signatures": ["type FolderQuery = Readonly<Record<string, string | undefined>>"],
+          "summary": "The query parameters of a read (`folder`, `item`, `cursor`, `limit`).",
+          "examples": [],
+          "members": [],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "folder-create",
+      "summary": "",
+      "exports": [
+        {
+          "name": "createFolder",
+          "kind": "function",
+          "import": "@sharadox/encrypted-folder-web-library/folder-create",
+          "signatures": ["createFolder(context: FolderContext, input: unknown): Promise<FolderAnswer<{ id: string }>>"],
+          "summary": "`POST /api/folder/create`: a new folder under the id its client made (a UUIDv7, unused), its sealed metadata and\nthe folder key's first generation wrapped to each member (the caller among them; an agent's Access wraps to its\nowner account too). Every member gets every permission; the caller's account (an Access's owner account) owns\nit. Refused as a conflict when the id is taken, the caller has no wrap or someone has two; `not-found` when a\nmember has no public keys. With `default: true` the folder also becomes its owner account's default folder, in the\nsame transaction: at most one per account, kept by the database's unique index (never a read first), so two made at\nonce leave one; another is refused as `default-exists` (409) and nothing is written.",
+          "examples": [
+            "await createFolder(context, { id, metadata, wraps: [{ kind: \"account\", identifier: \"ana\", wrappedKey, signature }] });"
+          ],
+          "members": [],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "folder-database",
+      "summary": "",
+      "exports": [
+        {
+          "name": "FolderDatabase",
+          "kind": "interface",
+          "import": "@sharadox/encrypted-folder-web-library/folder-database/type",
+          "signatures": ["interface FolderDatabase"],
+          "summary": "The folders' tables, as Kysely sees them (in the product's schema, first in the search path).",
+          "examples": [],
+          "members": [
+            {
+              "name": "folder",
+              "type": "Audit & { id: string; metadata_ciphertext: string; metadata_signature: string; metadata_signing_public_key: string }",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "folder_owner",
+              "type": "Audit & { id: Generated<string> } & Record<\"folder_id\", string> & { account_id: string }",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "folder_default",
+              "type": "Audit & { id: Generated<string> } & Record<\"folder_id\", string> & { account_id: string }",
+              "optional": false,
+              "summary": "An account's default folder: at most one per account, of a folder it owns.",
+              "default": ""
+            },
+            {
+              "name": "folder_key",
+              "type": "Audit & { id: Generated<string>; folder_id: string; generation: number }",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "folder_key_rotation",
+              "type": "Link<\"folder_id\">",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "folder_member",
+              "type": "Link<\"folder_id\">",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "folder_member_account",
+              "type": "Audit & { id: Generated<string> } & Record<\"folder_member_id\", string> & { account_id: string }",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "folder_member_access",
+              "type": "Audit & { id: Generated<string> } & Record<\"folder_member_id\", string> & { access_id: string }",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "folder_member_write",
+              "type": "Link<\"folder_member_id\">",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "folder_member_delete",
+              "type": "Link<\"folder_member_id\">",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "folder_member_share",
+              "type": "Link<\"folder_member_id\">",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "folder_member_invitation",
+              "type": "Link<\"folder_member_id\">",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "folder_member_former",
+              "type": "Link<\"folder_member_id\">",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "folder_member_anonymous",
+              "type": "Audit & { id: Generated<string> } & Record<\"folder_member_id\", string> & { generation: number; encryption_public_key: string; signing_public_key: string }",
+              "optional": false,
+              "summary": "A member whose account or Access was deleted: its public keys and their generation, nothing else.",
+              "default": ""
+            },
+            {
+              "name": "folder_key_wrap",
+              "type": "Audit & { id: Generated<string>; folder_key_id: string; folder_member_id: string; wrapped_key: string; signature: string; signing_public_key: string }",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "item",
+              "type": "Audit & { id: Generated<string> } & Record<\"folder_id\", string> & { id: string }",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "item_version",
+              "type": "Audit & { id: Generated<string>; item_id: string; folder_key_id: string; number: number; wrapped_key: string; content_ciphertext: string; signature: string; sig…",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "item_deleted",
+              "type": "Link<\"item_id\">",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            }
+          ],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "folder-delete",
+      "summary": "",
+      "exports": [
+        {
+          "name": "deleteFolder",
+          "kind": "function",
+          "import": "@sharadox/encrypted-folder-web-library/folder-delete",
+          "signatures": [
+            "deleteFolder(context: FolderContext, input: unknown): Promise<FolderAnswer<Record<string, never>>>"
+          ],
+          "summary": "`POST /api/folder/delete`: deletes a folder with its keys, members, wraps and items, by its owner only.",
+          "examples": ["await deleteFolder(context, { folderId });"],
+          "members": [],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "folder-key-rotate",
+      "summary": "",
+      "exports": [
+        {
+          "name": "rotateFolderKey",
+          "kind": "function",
+          "import": "@sharadox/encrypted-folder-web-library/folder-key-rotate",
+          "signatures": [
+            "rotateFolderKey(context: FolderContext, input: unknown): Promise<FolderAnswer<Record<string, never>>>"
+          ],
+          "summary": "`POST /api/folder/key/rotate`: after a removal, the next generation of the folder key, by a member who may share:\nnew sealed metadata, a signed wrap for every current member and the rewrapped key of every item in the folder\n(trash included), each exactly once. Each item's current version takes its new wrapped key under the new\ngeneration (older versions stay under theirs), and writes are taken again. A conflict when no rotation is\npending, the generation isn't the next one, or anyone or anything is left out or added.",
+          "examples": ["await rotateFolderKey(context, { folderId, generation: 2, metadata, wraps, items });"],
+          "members": [],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "folder-list",
+      "summary": "",
+      "exports": [
+        {
+          "name": "listFolders",
+          "kind": "function",
+          "import": "@sharadox/encrypted-folder-web-library/folder-list",
+          "signatures": ["listFolders(context: FolderContext): Promise<FolderAnswer<{ folders: FolderEntry[] }>>"],
+          "summary": "`GET /api/folder/list`: every folder the caller belongs to (invitations included, so they can be accepted), each\nwith its current generation, its sealed metadata, the caller's permissions, ownership, whether a rotation is\npending, whether it is the caller's own default folder (its owner account's, for the account and its Accesses), and the caller's own signed wrap of the current key with the signer's signing key.",
+          "examples": ["const answer = await listFolders(context); // { status: 200, body: { folders: [...] } }"],
+          "members": [],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "folder-member-accept",
+      "summary": "",
+      "exports": [
+        {
+          "name": "acceptFolderMember",
+          "kind": "function",
+          "import": "@sharadox/encrypted-folder-web-library/folder-member-accept",
+          "signatures": [
+            "acceptFolderMember(context: FolderContext, input: unknown): Promise<FolderAnswer<Record<string, never>>>"
+          ],
+          "summary": "`POST /api/folder/member/accept`: the invited caller accepts a folder, which then opens to it (accepting again\nchanges nothing). Anyone who isn't a member is refused as `forbidden`.",
+          "examples": ["await acceptFolderMember(context, { folderId });"],
+          "members": [],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "folder-member-add",
+      "summary": "",
+      "exports": [
+        {
+          "name": "addFolderMember",
+          "kind": "function",
+          "import": "@sharadox/encrypted-folder-web-library/folder-member-add",
+          "signatures": [
+            "addFolderMember(context: FolderContext, input: unknown): Promise<FolderAnswer<Record<string, never>>>"
+          ],
+          "summary": "`POST /api/folder/member/add`: invites an account (by its Identifier) or an artificial-intelligence Access (by its\nid) with the permissions given and its signed wrap of the current key, by a member who may share. The new member\nsees the folder as an invitation until it accepts. `not-found` when the site has no public keys for it; a\nconflict when it already is a member.",
+          "examples": [
+            "await addFolderMember(context, { folderId, member: { kind: \"account\", identifier: \"ana\" }, permission, wrappedKey, signature });"
+          ],
+          "members": [],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "folder-member-list",
+      "summary": "",
+      "exports": [
+        {
+          "name": "listFolderMembers",
+          "kind": "function",
+          "import": "@sharadox/encrypted-folder-web-library/folder-member-list",
+          "signatures": [
+            "listFolderMembers(context: FolderContext, query: FolderQuery): Promise<FolderAnswer<{ members: MemberEntry[] }>>"
+          ],
+          "summary": "`GET /api/folder/member/list?folder=`: every member of a folder (invited and former ones too, the latter kept to\ncheck what they signed), each with its identifier and current public keys, for any current member, invited or not.\nA member whose keys the site can't read makes it `not-found`, as the reference server does.",
+          "examples": ["const answer = await listFolderMembers(context, { folder: folderId });"],
+          "members": [],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "folder-member-remove",
+      "summary": "",
+      "exports": [
+        {
+          "name": "removeFolderMember",
+          "kind": "function",
+          "import": "@sharadox/encrypted-folder-web-library/folder-member-remove",
+          "signatures": [
+            "removeFolderMember(context: FolderContext, input: unknown): Promise<FolderAnswer<{ generation: number }>>"
+          ],
+          "summary": "`POST /api/folder/member/remove`: removes a current member, by a member who may share (never the owner, a\nconflict). At once the member becomes former, every wrap of theirs is deleted (the server stops handing them\nanything) and a rotation starts, refusing writes until the remover's client sends the next generation\n(`/api/folder/key/rotate`). Answers that generation.",
+          "examples": [
+            "const answer = await removeFolderMember(context, { folderId, memberId }); // { status: 200, body: { generation: 2 } }"
+          ],
+          "members": [],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "folder-member-set",
+      "summary": "",
+      "exports": [
+        {
+          "name": "setFolderMember",
+          "kind": "function",
+          "import": "@sharadox/encrypted-folder-web-library/folder-member-set",
+          "signatures": [
+            "setFolderMember(context: FolderContext, input: unknown): Promise<FolderAnswer<Record<string, never>>>"
+          ],
+          "summary": "`POST /api/folder/member/set`: sets a current member's permissions (write, delete, share), by a member who may\nshare. The owner keeps all of them: changing the owner's is a conflict.",
+          "examples": [
+            "await setFolderMember(context, { folderId, memberId, permission: { write: true, delete: false, share: false } });"
+          ],
+          "members": [],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "folder-migrate",
+      "summary": "",
+      "exports": [
+        {
+          "name": "migrateFolder",
+          "kind": "function",
+          "import": "@sharadox/encrypted-folder-web-library/folder-migrate",
+          "signatures": ["migrateFolder(database: Kysely<Schema>, options: FolderMigrationOptions): Promise<string[]>"],
+          "summary": "Brings the folders' tables up to date in a product's schema (made when missing): forward only, in one transaction\nbehind a lock, refusing an edited or removed migration (checksummed), recorded in `<schema>.folder_migration`. It\nruns on one connection with the schema first in its search path, then puts that connection's search path back.\nReturns the names it applied. Run it as a deploy step, before the new code serves anyone.",
+          "examples": [
+            "await migrateFolder(database, { schema: \"calendar\" }); // [\"0001-folder\", \"0002-orphan-delete\"], or [] when up to date"
+          ],
+          "members": [],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "folder-migration",
+      "summary": "",
+      "exports": [
+        {
+          "name": "FOLDER_MIGRATION_TABLE",
+          "kind": "constant",
+          "import": "@sharadox/encrypted-folder-web-library/folder-migration",
+          "signatures": ["FOLDER_MIGRATION_TABLE: \"folder_migration\""],
+          "summary": "The table that records which folder migrations a schema has applied, in that schema.",
+          "examples": [
+            "await migrate(database, createFolderMigrations({ schema: \"calendar\" }), { table: FOLDER_MIGRATION_TABLE });"
+          ],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "FOLDER_TABLES",
+          "kind": "constant",
+          "import": "@sharadox/encrypted-folder-web-library/folder-migration",
+          "signatures": [
+            "FOLDER_TABLES: readonly [\"folder\", \"folder_owner\", \"folder_key\", \"folder_key_rotation\", \"folder_member\", \"folder_member_account\", \"folder_member_access\", \"folder_member_write\"…"
+          ],
+          "summary": "Every table the folder migrations make (besides the migration records), for backups and checks.",
+          "examples": ["FOLDER_TABLES.includes(\"item_version\"); // true"],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "KEY_MAXIMUM_LENGTH",
+          "kind": "constant",
+          "import": "@sharadox/encrypted-folder-web-library/folder-migration",
+          "signatures": ["KEY_MAXIMUM_LENGTH: 1024"],
+          "summary": "The longest text of a key, a wrap or a signature the server takes.",
+          "examples": ["signature.length <= KEY_MAXIMUM_LENGTH;"],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "METADATA_MAXIMUM_LENGTH",
+          "kind": "constant",
+          "import": "@sharadox/encrypted-folder-web-library/folder-migration",
+          "signatures": ["METADATA_MAXIMUM_LENGTH: 65536"],
+          "summary": "The longest text of a folder's encrypted metadata the server takes.",
+          "examples": ["metadata.ciphertext.length <= METADATA_MAXIMUM_LENGTH;"],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "CONTENT_MAXIMUM_LENGTH",
+          "kind": "constant",
+          "import": "@sharadox/encrypted-folder-web-library/folder-migration",
+          "signatures": ["CONTENT_MAXIMUM_LENGTH: 1400000"],
+          "summary": "The longest text of an item's encrypted content the server takes (about 1 MiB of bytes): a site's request size\nlimit should allow it.",
+          "examples": ["version.contentCiphertext.length <= CONTENT_MAXIMUM_LENGTH;"],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "createFolderMigrations",
+          "kind": "function",
+          "import": "@sharadox/encrypted-folder-web-library/folder-migration",
+          "signatures": ["createFolderMigrations(properties: FolderMigrationOptions): Migration[]"],
+          "summary": "encrypted-folder-web-library's migrations, forward only, for `migrate` (or `migrateFolder`, which runs them in the\nright schema): the folders' tables in `schema` (each product its own: `calendar`, `credentials`), owners and\naccount members referencing `accountTable` (`account.account`), Access members `accessTable` (`account.access`),\nand the audit columns `actorTable` (`account.application_account`), with the actor setting `<schema>.actor`. The\nsame options must be given every time, or the migrations read as changed.",
+          "examples": [
+            "await migrate(database, createFolderMigrations({ schema: \"calendar\" }), { table: FOLDER_MIGRATION_TABLE });"
+          ],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "FolderMigrationOptions",
+          "kind": "interface",
+          "import": "@sharadox/encrypted-folder-web-library/folder-migration/type",
+          "signatures": ["interface FolderMigrationOptions"],
+          "summary": "Where encrypted-folder-web-library's tables go, and what they reference outside it.",
+          "examples": [],
+          "members": [
+            {
+              "name": "schema",
+              "type": "string",
+              "optional": false,
+              "summary": "The product's schema (`calendar`, `credentials`): the tables, their functions and the actor setting live there.",
+              "default": ""
+            },
+            {
+              "name": "accountTable",
+              "type": "string",
+              "optional": true,
+              "summary": "The accounts' table, which owners and account members reference (`account.account` by default).",
+              "default": ""
+            },
+            {
+              "name": "accessTable",
+              "type": "string",
+              "optional": true,
+              "summary": "The Access table, which artificial-intelligence members reference (`account.access` by default).",
+              "default": ""
+            },
+            {
+              "name": "actorTable",
+              "type": "string",
+              "optional": true,
+              "summary": "The table of whoever acts, which the audit columns reference (`account.application_account` by default).",
+              "default": ""
+            },
+            {
+              "name": "accountKeyTable",
+              "type": "string",
+              "optional": true,
+              "summary": "The accounts' public keys (`account.account_key` by default: account_id, generation, both public keys).",
+              "default": ""
+            },
+            {
+              "name": "accessKeyTable",
+              "type": "string",
+              "optional": true,
+              "summary": "The Accesses' public keys (`account.access_key` by default: access_id and both public keys).",
+              "default": ""
+            }
+          ],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "folder-refusal",
+      "summary": "",
+      "exports": [
+        {
+          "name": "FolderRefusal",
+          "kind": "class",
+          "import": "@sharadox/encrypted-folder-web-library/folder-refusal",
+          "signatures": ["class FolderRefusal extends Error"],
+          "summary": "Thrown by the folder API's handlers to refuse a request: its reason and the HTTP status that goes with it\n(`invalid` 400, `unauthorized` 401, `forbidden` 403, `not-found` 404, `method-not-allowed` 405, `conflict` 409, `default-exists` 409 when the owner account\nalready has its default folder),\nwhich `answerFolder` turns into the answer. The same reasons end-to-end-encryption-web-library's `FolderApiError`\ncarries in the client.",
+          "examples": ["if (!member) throw new FolderRefusal(\"forbidden\");"],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "FolderRefusalReason",
+          "kind": "type",
+          "import": "@sharadox/encrypted-folder-web-library/folder-refusal/type",
+          "signatures": [
+            "type FolderRefusalReason = \"invalid\" | \"unauthorized\" | \"forbidden\" | \"not-found\" | \"method-not-allowed\" | \"conflict\" | \"default-exists\" | \"rotation\""
+          ],
+          "summary": "Why the folder API refused a request, as its answers name it (`{ \"error\": \"<reason>\" }`).",
+          "examples": [],
+          "members": [],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "folder-rename",
+      "summary": "",
+      "exports": [
+        {
+          "name": "renameFolder",
+          "kind": "function",
+          "import": "@sharadox/encrypted-folder-web-library/folder-rename",
+          "signatures": [
+            "renameFolder(context: FolderContext, input: unknown): Promise<FolderAnswer<Record<string, never>>>"
+          ],
+          "summary": "`POST /api/folder/rename`: new sealed metadata (name, color, description) for a folder, by a member who may share.",
+          "examples": ["await renameFolder(context, { folderId, metadata });"],
+          "members": [],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "folder-route-way",
+      "summary": "",
+      "exports": [
+        {
+          "name": "FOLDER_ACTIONS",
+          "kind": "constant",
+          "import": "@sharadox/encrypted-folder-web-library/folder-route-way",
+          "signatures": ["FOLDER_ACTIONS: readonly [\"folder\", \"item\", \"folder-member\"]"],
+          "summary": "The folder API's Actions, for a product to declare in the account system with every way: `folder` (the folders\nthemselves and their keys), `item` (what is in them) and `folder-member` (sharing).",
+          "examples": ["const actions = FOLDER_ACTIONS.map((identifier) => ({ identifier, ways: EVERY_WAY }));"],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "FOLDER_ROUTE_WAY",
+          "kind": "constant",
+          "import": "@sharadox/encrypted-folder-web-library/folder-route-way",
+          "signatures": [
+            "FOLDER_ROUTE_WAY: Readonly<Record<Exclude<keyof typeof FOLDER_API_PATH, \"public-key-read\">, FolderRouteWay>>"
+          ],
+          "summary": "The Action and way each folder API route does, which `answerFolderApi` asks the site's `authorize` about before\nanything else (every route but `public-key-read`, account-web-library's): listing and reading are `read`; making\none `create`; renaming, rotating a key, moving, restoring, setting or accepting a member `write`; deleting and\nremoving `delete`.",
+          "examples": ["FOLDER_ROUTE_WAY[\"item-move\"]; // { action: \"item\", way: \"write\" }"],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "FolderAction",
+          "kind": "type",
+          "import": "@sharadox/encrypted-folder-web-library/folder-route-way/type",
+          "signatures": ["type FolderAction = typeof FOLDER_ACTIONS[number]"],
+          "summary": "One of the folder API's Actions: `folder`, `item` or `folder-member` (sharing).",
+          "examples": [],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "FolderWay",
+          "kind": "type",
+          "import": "@sharadox/encrypted-folder-web-library/folder-route-way/type",
+          "signatures": ["type FolderWay = \"create\" | \"read\" | \"write\" | \"delete\""],
+          "summary": "The four ways an Action is done, as the account system names them.",
+          "examples": [],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "FolderRouteWay",
+          "kind": "interface",
+          "import": "@sharadox/encrypted-folder-web-library/folder-route-way/type",
+          "signatures": ["interface FolderRouteWay"],
+          "summary": "The Action and way a folder API route does.",
+          "examples": [],
+          "members": [
+            {
+              "name": "action",
+              "type": "\"folder\" | \"item\" | \"folder-member\"",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "way",
+              "type": "FolderWay",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            }
+          ],
+          "deprecated": null
+        },
+        {
+          "name": "FolderAuthorization",
+          "kind": "type",
+          "import": "@sharadox/encrypted-folder-web-library/folder-route-way/type",
+          "signatures": ["type FolderAuthorization = { allowed: true } | { allowed: false; reason: string }"],
+          "summary": "What the site's `authorize` answers: allowed, or refused with the account system's reason.",
+          "examples": [],
+          "members": [],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "folder-store",
+      "summary": "",
+      "exports": [
+        {
+          "name": "PERMISSION_TABLE",
+          "kind": "constant",
+          "import": "@sharadox/encrypted-folder-web-library/folder-store",
+          "signatures": [
+            "PERMISSION_TABLE: { write: \"folder_member_write\"; delete: \"folder_member_delete\"; share: \"folder_member_share\" }"
+          ],
+          "summary": "The permissions' presence tables, by the permission each holds.",
+          "examples": ["PERMISSION_TABLE.write; // \"folder_member_write\""],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "requireCaller",
+          "kind": "function",
+          "import": "@sharadox/encrypted-folder-web-library/folder-store",
+          "signatures": ["requireCaller(context: FolderContext): FolderCaller"],
+          "summary": "The caller, or a refusal as `unauthorized` when the site found no valid session or token.",
+          "examples": ["const caller = requireCaller(context);"],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "callerId",
+          "kind": "function",
+          "import": "@sharadox/encrypted-folder-web-library/folder-store",
+          "signatures": ["callerId(caller: FolderCaller): string"],
+          "summary": "The caller's id as stored: an account's own id (`ownerAccountId`), an Access's id (its identifier on the wire).",
+          "examples": ["callerId({ kind: \"account\", identifier: \"ana\", ownerAccountId }); // ownerAccountId"],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "changeInTransaction",
+          "kind": "function",
+          "import": "@sharadox/encrypted-folder-web-library/folder-store",
+          "signatures": [
+            "changeInTransaction(context: FolderContext, work: (database: Database) => Promise<Result>): Promise<Result>"
+          ],
+          "summary": "Runs a change in one transaction (or the site's own, when `database` already is one), acting as the context's\nApplication Account (`<schema>.actor`) when it names one.",
+          "examples": [
+            "await changeInTransaction(context, (database) => database.deleteFrom(\"folder\").where(\"id\", \"=\", id).execute());"
+          ],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "lockFolder",
+          "kind": "function",
+          "import": "@sharadox/encrypted-folder-web-library/folder-store",
+          "signatures": ["lockFolder(database: Database, folderId: string | undefined): Promise<void>"],
+          "summary": "Locks a folder's row until the transaction ends, so its changes (a rotation, a write) happen one at a time; a\nfolder that doesn't exist (or an id that can't be one) is refused as `not-found`.",
+          "examples": ["await lockFolder(database, folderId);"],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "findFolder",
+          "kind": "function",
+          "import": "@sharadox/encrypted-folder-web-library/folder-store",
+          "signatures": ["findFolder(database: Database, folderId: string | undefined): Promise<string>"],
+          "summary": "Whether a folder exists, without locking it (for reads); refused as `not-found` otherwise.",
+          "examples": ["await findFolder(database, query.folder);"],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "findItemFolder",
+          "kind": "function",
+          "import": "@sharadox/encrypted-folder-web-library/folder-store",
+          "signatures": ["findItemFolder(database: Database, itemId: string | undefined): Promise<string>"],
+          "summary": "The folder an item is in, or a refusal as `not-found`.",
+          "examples": ["const folderId = await findItemFolder(database, itemId);"],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "lockItem",
+          "kind": "function",
+          "import": "@sharadox/encrypted-folder-web-library/folder-store",
+          "signatures": ["lockItem(database: Database, itemId: string): Promise<string>"],
+          "summary": "Locks the folder an item is in, then the item, and answers the folder; an item moved meanwhile is a conflict.",
+          "examples": ["const folderId = await lockItem(database, itemId);"],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "readMembers",
+          "kind": "function",
+          "import": "@sharadox/encrypted-folder-web-library/folder-store",
+          "signatures": ["readMembers(database: Database, folderId: string): Promise<StoredMember[]>"],
+          "summary": "Every member of a folder, former ones too, in the order they joined.",
+          "examples": ["const members = await readMembers(database, folderId);"],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "findCaller",
+          "kind": "function",
+          "import": "@sharadox/encrypted-folder-web-library/folder-store",
+          "signatures": ["findCaller(members: StoredMember[], caller: FolderCaller): StoredMember | undefined"],
+          "summary": "The caller's current (not former) membership among a folder's members, or undefined.",
+          "examples": ["const own = findCaller(members, caller);"],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "checkMember",
+          "kind": "function",
+          "import": "@sharadox/encrypted-folder-web-library/folder-store",
+          "signatures": [
+            "checkMember(database: Database, folderId: string, caller: FolderCaller, properties?: { permission?: keyof FolderPermission; owner?: boolean }): Promise<{ own: StoredMember; members: StoredMember[] }>"
+          ],
+          "summary": "The caller's membership if it accepted and has the permission (and owns the folder, when `owner`), else a\nrefusal as `forbidden`: the reference server's rule.",
+          "examples": ["await checkMember(database, folderId, caller, { permission: \"write\" });"],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "readFolderKey",
+          "kind": "function",
+          "import": "@sharadox/encrypted-folder-web-library/folder-store",
+          "signatures": [
+            "readFolderKey(database: Database, folderId: string): Promise<{ id: string; generation: number }>"
+          ],
+          "summary": "A folder's current key: its newest generation.",
+          "examples": ["const { id, generation } = await readFolderKey(database, folderId);"],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "isRotating",
+          "kind": "function",
+          "import": "@sharadox/encrypted-folder-web-library/folder-store",
+          "signatures": ["isRotating(database: Database, folderId: string): Promise<boolean>"],
+          "summary": "Whether a member's removal is waiting for the next generation.",
+          "examples": ["if (await isRotating(database, folderId)) // refuse writes"],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "checkWritable",
+          "kind": "function",
+          "import": "@sharadox/encrypted-folder-web-library/folder-store",
+          "signatures": [
+            "checkWritable(database: Database, folderId: string, generation: number): Promise<{ id: string; generation: number }>"
+          ],
+          "summary": "The folder's current key when a write under `generation` may happen: refused with `rotation` while the folder waits\nfor its next generation (a member removed or deleted), and as a conflict under any other generation, so nothing is\nwritten under a key a member who left had.",
+          "examples": ["const key = await checkWritable(database, folderId, body.generation);"],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "setPermissions",
+          "kind": "function",
+          "import": "@sharadox/encrypted-folder-web-library/folder-store",
+          "signatures": [
+            "setPermissions(database: Database, memberId: string, permission: FolderPermission): Promise<void>"
+          ],
+          "summary": "Sets a member's permissions: a presence row for each one granted, none for the others.",
+          "examples": ["await setPermissions(database, memberId, { write: true, delete: false, share: false });"],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "insertMember",
+          "kind": "function",
+          "import": "@sharadox/encrypted-folder-web-library/folder-store",
+          "signatures": [
+            "insertMember(database: Database, input: { folderId; kind; referenceId; permission; invitation; wrap }): Promise<string>"
+          ],
+          "summary": "Adds a member with its type, permissions, invitation (when not yet accepted) and its wrap of a key; answers its id.",
+          "examples": [
+            "const memberId = await insertMember(database, { folderId, kind: \"account\", referenceId, permission, invitation: true, wrap });"
+          ],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "readCallerKeys",
+          "kind": "function",
+          "import": "@sharadox/encrypted-folder-web-library/folder-store",
+          "signatures": ["readCallerKeys(context: FolderContext, caller: FolderCaller): Promise<PublicKeyRecord>"],
+          "summary": "The caller's own public keys (for the signing key stored with each wrap it signs); refused as `forbidden` when\nthe site has none for it (an account that hasn't set up encryption).",
+          "examples": ["const { signingPublicKey } = await readCallerKeys(context, caller);"],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "readItemEntries",
+          "kind": "function",
+          "import": "@sharadox/encrypted-folder-web-library/folder-store",
+          "signatures": [
+            "readItemEntries(database: Database, filter: { itemId: string } | { folderId: string; after?: string; limit: number }): Promise<ItemEntry[]>"
+          ],
+          "summary": "Items as the API hands them: each with its newest version, the generation of the key that version is under, and\nwhether it is in the trash; those of a folder after a cursor (by id) or one by its id.",
+          "examples": ["const [entry] = await readItemEntries(database, { itemId });"],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "StoredMember",
+          "kind": "interface",
+          "import": "@sharadox/encrypted-folder-web-library/folder-store/type",
+          "signatures": ["interface StoredMember"],
+          "summary": "A folder's member as stored: its type, the account's or Access's id, and its presence rows.",
+          "examples": [],
+          "members": [
+            {
+              "name": "id",
+              "type": "string",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "kind",
+              "type": "\"account\" | \"access\" | \"anonymous\"",
+              "optional": false,
+              "summary": "An account, an Access, or `anonymous`: one whose account or Access was deleted (always former).",
+              "default": ""
+            },
+            {
+              "name": "referenceId",
+              "type": "string",
+              "optional": false,
+              "summary": "The account's or Access's id; an anonymous member's own id.",
+              "default": ""
+            },
+            {
+              "name": "publicKeys",
+              "type": "{ encryptionPublicKey: string; signingPublicKey: string }",
+              "optional": true,
+              "summary": "An anonymous member's public keys (base64url), kept from its account or Access.",
+              "default": ""
+            },
+            {
+              "name": "permission",
+              "type": "FolderPermission",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "owner",
+              "type": "boolean",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "invitation",
+              "type": "boolean",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "former",
+              "type": "boolean",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            }
+          ],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "item-create",
+      "summary": "",
+      "exports": [
+        {
+          "name": "createItem",
+          "kind": "function",
+          "import": "@sharadox/encrypted-folder-web-library/item-create",
+          "signatures": ["createItem(context: FolderContext, input: unknown): Promise<FolderAnswer<{ id: string }>>"],
+          "summary": "`POST /api/item/create`: a new item under the id its client made (a UUIDv7, unused) with its first version, by a\nmember who may write, under the folder's current generation; a conflict during a rotation, under another\ngeneration, or for a taken id. An optional `readable` part (NOT encrypted) goes through the context's\n`readable` hook in the same transaction: refused or failed, no item is made.",
+          "examples": ["await createItem(context, { id, folderId, generation: 1, version });"],
+          "members": [],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "item-delete",
+      "summary": "",
+      "exports": [
+        {
+          "name": "deleteItem",
+          "kind": "function",
+          "import": "@sharadox/encrypted-folder-web-library/item-delete",
+          "signatures": [
+            "deleteItem(context: FolderContext, input: unknown): Promise<FolderAnswer<Record<string, never>>>"
+          ],
+          "summary": "`POST /api/item/delete`: puts an item in the trash (emptied after 30 days by `emptyTrash`), by a member of its\nfolder who may delete; deleting it again changes nothing.",
+          "examples": ["await deleteItem(context, { itemId });"],
+          "members": [],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "item-list",
+      "summary": "",
+      "exports": [
+        {
+          "name": "ITEM_PAGE_MAXIMUM",
+          "kind": "constant",
+          "import": "@sharadox/encrypted-folder-web-library/item-list",
+          "signatures": ["ITEM_PAGE_MAXIMUM: 100"],
+          "summary": "The most items one page holds (and how many when the client doesn't say).",
+          "examples": ["await listItems(context, { folder: folderId, limit: String(ITEM_PAGE_MAXIMUM) });"],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "listItems",
+          "kind": "function",
+          "import": "@sharadox/encrypted-folder-web-library/item-list",
+          "signatures": ["listItems(context: FolderContext, query: FolderQuery): Promise<FolderAnswer<ItemPage>>"],
+          "summary": "`GET /api/item/list?folder=&cursor=&limit=`: a page of a folder's items (trash included), each with its newest\nversion, for a member who accepted. Keyset paging by item id (UUIDv7s, so about the order they were made):\n`cursor` is the last id of the page before, `limit` from 1 to 100 (more is taken as 100), and `nextCursor` is null\non the last page. With the context's `readable` hook, each item carries its readable part (one `read` per page).",
+          "examples": ["const answer = await listItems(context, { folder: folderId, limit: \"50\" });"],
+          "members": [],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "item-move",
+      "summary": "",
+      "exports": [
+        {
+          "name": "moveItem",
+          "kind": "function",
+          "import": "@sharadox/encrypted-folder-web-library/item-move",
+          "signatures": [
+            "moveItem(context: FolderContext, input: unknown): Promise<FolderAnswer<Record<string, never>>>"
+          ],
+          "summary": "`POST /api/item/move`: moves an item to another folder, by a member who may write in both, with its item key\nrewrapped under the target's current generation (a conflict during the target's rotation or under another\ngeneration). Only the current version moves its key; the content stays as it was.",
+          "examples": ["await moveItem(context, { itemId, folderId: target, generation: 1, wrappedKey });"],
+          "members": [],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "item-read",
+      "summary": "",
+      "exports": [
+        {
+          "name": "readItem",
+          "kind": "function",
+          "import": "@sharadox/encrypted-folder-web-library/item-read",
+          "signatures": ["readItem(context: FolderContext, query: FolderQuery): Promise<FolderAnswer<ItemEntry>>"],
+          "summary": "`GET /api/item/read?item=`: one item with its newest version, for a member of its folder who accepted, and its\nreadable part when the context has a `readable` hook that holds one.",
+          "examples": ["const answer = await readItem(context, { item: itemId });"],
+          "members": [],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "item-restore",
+      "summary": "",
+      "exports": [
+        {
+          "name": "restoreItem",
+          "kind": "function",
+          "import": "@sharadox/encrypted-folder-web-library/item-restore",
+          "signatures": [
+            "restoreItem(context: FolderContext, input: unknown): Promise<FolderAnswer<Record<string, never>>>"
+          ],
+          "summary": "`POST /api/item/restore`: takes an item out of the trash, by a member of its folder who may delete; restoring one\nthat isn't there changes nothing.",
+          "examples": ["await restoreItem(context, { itemId });"],
+          "members": [],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "item-write",
+      "summary": "",
+      "exports": [
+        {
+          "name": "writeItem",
+          "kind": "function",
+          "import": "@sharadox/encrypted-folder-web-library/item-write",
+          "signatures": [
+            "writeItem(context: FolderContext, input: unknown): Promise<FolderAnswer<Record<string, never>>>"
+          ],
+          "summary": "`POST /api/item/write`: a new version of an item, by a member of its folder who may write, under the current\ngeneration (a conflict during a rotation or under another one). The new version becomes current; the old ones stay.\nAn optional `readable` part (NOT encrypted) goes through the context's `readable` hook in the same transaction:\nrefused or failed, no version is added.",
+          "examples": ["await writeItem(context, { itemId, generation: 1, version });"],
+          "members": [],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "maintenance-answer",
+      "summary": "",
+      "exports": [
+        {
+          "name": "answerMaintenance",
+          "kind": "function",
+          "import": "@sharadox/encrypted-folder-web-library/maintenance-answer",
+          "signatures": [
+            "answerMaintenance(request: Request, properties: MaintenanceAnswerOptions<Extra>): Promise<Response>"
+          ],
+          "summary": "A product's daily maintenance route (`GET /api/maintenance`, called by Vercel's cron with the environment's\n`CRON_SECRET` as its Bearer). Anyone else, or no secret set, gets 401 `{ error: \"unauthorized\" }` and nothing runs.\nOtherwise it empties the trash first (`emptyTrash`: items deleted `TRASH_DAYS` ago or more), then runs the product's\n`extra` work with the same database, answering `{ trashEmptied }`, with `extra`'s result under `extra` when there is\na hook. If `extra` throws, 500 `{ error: \"maintenance-failed\", trashEmptied }`, the error kept to itself. Never\ncached.",
+          "examples": [
+            "export async function GET(request: Request) {\n  const { folderDatabase } = await productRuntime();\n  return answerMaintenance(request, {\n    database: folderDatabase,\n    secret: process.env.CRON_SECRET,\n    extra: async () => ({ requeued: await requeueDueReminders() }),\n  });\n}"
+          ],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "MaintenanceAnswerOptions",
+          "kind": "interface",
+          "import": "@sharadox/encrypted-folder-web-library/maintenance-answer/type",
+          "signatures": ["interface MaintenanceAnswerOptions"],
+          "summary": "What a product's daily maintenance route works on.",
+          "examples": [],
+          "members": [
+            {
+              "name": "database",
+              "type": "Kysely<FolderDatabase>",
+              "optional": false,
+              "summary": "The product's folder tables.",
+              "default": ""
+            },
+            {
+              "name": "secret",
+              "type": "string | undefined",
+              "optional": false,
+              "summary": "The environment's `CRON_SECRET`: with none set (or empty), every call is refused.",
+              "default": ""
+            },
+            {
+              "name": "extra",
+              "type": "(database: Kysely<FolderDatabase>) => Extra | Promise<Extra>",
+              "optional": true,
+              "summary": "The product's own work, run after the trash is emptied, with the same database; its result is answered as `extra`.",
+              "default": ""
+            },
+            {
+              "name": "empty",
+              "type": "(database: Kysely<FolderDatabase>) => Promise<number>",
+              "optional": true,
+              "summary": "Empties the trash, answering how many items went (`emptyTrash` by default; tests pass their own).",
+              "default": ""
+            }
+          ],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "readable-attach",
+      "summary": "",
+      "exports": [
+        {
+          "name": "attachReadable",
+          "kind": "function",
+          "import": "@sharadox/encrypted-folder-web-library/readable-attach",
+          "signatures": ["attachReadable(context: FolderContext, entries: ItemEntry[]): Promise<ItemEntry[]>"],
+          "summary": "Gives items the product's readable part (NOT encrypted: Calendar's event times) from its `readable` hook, with one\n`read` for all of them (never one per item). An item the hook's map has nothing for, every item when the context\nhas no hook, and an empty list (no call at all) stay as they are. Call it after the permission checks.",
+          "examples": [
+            "const items = await attachReadable(context, await readItemEntries(context.database, { itemId }));"
+          ],
+          "members": [],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "readable-prepare",
+      "summary": "",
+      "exports": [
+        {
+          "name": "ReadableStep",
+          "kind": "interface",
+          "import": "@sharadox/encrypted-folder-web-library/readable-prepare",
+          "signatures": ["interface ReadableStep"],
+          "summary": "The two steps of an item's readable part, run inside the item's transaction.",
+          "examples": [],
+          "members": [
+            {
+              "name": "check",
+              "type": "() => void",
+              "optional": false,
+              "summary": "Runs the product's check (after the permission checks, before any write): `invalid` when it says no.",
+              "default": ""
+            },
+            {
+              "name": "write",
+              "type": "(transaction: Kysely<FolderDatabase>, itemId: string) => Promise<void>",
+              "optional": false,
+              "summary": "Writes the readable part through the product's hook, after the item's own rows, in the same transaction.",
+              "default": ""
+            }
+          ],
+          "deprecated": null
+        },
+        {
+          "name": "prepareReadable",
+          "kind": "function",
+          "import": "@sharadox/encrypted-folder-web-library/readable-prepare",
+          "signatures": ["prepareReadable(context: FolderContext, body: { readable?: unknown }): ReadableStep"],
+          "summary": "Prepares an item create's or write's optional readable part (not encrypted, for what the product's server must\nread: Calendar's event times). A body without one gives steps that do nothing (the hook is never called); a body\nwith one but a context without `readable` is refused as `invalid` at once.",
+          "examples": [
+            "const readable = prepareReadable(context, body);\n// in the transaction, after the permission checks:\nreadable.check();\n// … the item's own rows …\nawait readable.write(database, itemId);"
+          ],
+          "members": [],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "test-folder-api",
+      "summary": "",
+      "exports": [
+        {
+          "name": "createTestFolderApi",
+          "kind": "function",
+          "import": "@sharadox/encrypted-folder-web-library/test-folder-api",
+          "signatures": ["createTestFolderApi(properties?: { schema?: string }): Promise<TestFolderApi>"],
+          "summary": "The folder API on a Postgres in memory (`createTestFolderDatabase`), with accounts and Accesses whose public keys\nare opaque texts (the server can't tell them from real ones) and helpers to make folders, members and items over\nHTTP: for this library's tests and a product's own tests of its routes.",
+          "examples": [
+            "const api = await createTestFolderApi();\nconst ana = await api.addAccount(\"ana\");\nconst folderId = await api.createFolder(ana);\n(await api.request(ana, \"/api/folder/list\")).body; // { folders: [{ id: folderId, … }] }\nawait api.close();"
+          ],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "TestFolderApiUser",
+          "kind": "interface",
+          "import": "@sharadox/encrypted-folder-web-library/test-folder-api/type",
+          "signatures": ["interface TestFolderApiUser"],
+          "summary": "A person or an agent of the test API: its identity, its stored id and its opaque public keys.",
+          "examples": [],
+          "members": [
+            {
+              "name": "identity",
+              "type": "FolderCaller",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "id",
+              "type": "string",
+              "optional": false,
+              "summary": "The account's or Access's id in the stand-in tables.",
+              "default": ""
+            },
+            {
+              "name": "encryptionPublicKey",
+              "type": "string",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "signingPublicKey",
+              "type": "string",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            }
+          ],
+          "deprecated": null
+        },
+        {
+          "name": "TestFolderApiAnswer",
+          "kind": "interface",
+          "import": "@sharadox/encrypted-folder-web-library/test-folder-api/type",
+          "signatures": ["interface TestFolderApiAnswer"],
+          "summary": "An answer of the test API.",
+          "examples": [],
+          "members": [
+            {
+              "name": "status",
+              "type": "number",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "body",
+              "type": "unknown",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            }
+          ],
+          "deprecated": null
+        },
+        {
+          "name": "TestFolderApi",
+          "kind": "interface",
+          "import": "@sharadox/encrypted-folder-web-library/test-folder-api/type",
+          "signatures": ["interface TestFolderApi"],
+          "summary": "The folder API on a Postgres in memory, with people, agents and opaque ciphertexts, for HTTP-level tests.",
+          "examples": [],
+          "members": [
+            {
+              "name": "memory",
+              "type": "TestFolderDatabase",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "actorId",
+              "type": "string",
+              "optional": false,
+              "summary": "The Application Account every change acts as (the audit columns' `created_by`).",
+              "default": ""
+            },
+            {
+              "name": "addAccount",
+              "type": "(identifier: string) => Promise<TestFolderApiUser>",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "addAccess",
+              "type": "(owner: TestFolderApiUser) => Promise<TestFolderApiUser>",
+              "optional": false,
+              "summary": "An artificial-intelligence Access of `owner`'s account; its identifier is its id.",
+              "default": ""
+            },
+            {
+              "name": "forgetPublicKeys",
+              "type": "(user: TestFolderApiUser) => void",
+              "optional": false,
+              "summary": "From now on the site has no public keys for this user.",
+              "default": ""
+            },
+            {
+              "name": "context",
+              "type": "(user?: TestFolderApiUser) => FolderContext",
+              "optional": false,
+              "summary": "The context the handlers get for a request by `user` (none: no session).",
+              "default": ""
+            },
+            {
+              "name": "request",
+              "type": "(user: TestFolderApiUser | undefined, path: string, body?: unknown, method?: string) => Promise<TestFolderApiAnswer>",
+              "optional": false,
+              "summary": "Sends a request through `answerFolderApi`: `GET` without a body, `POST` with one (a text is sent as it is).",
+              "default": ""
+            },
+            {
+              "name": "newId",
+              "type": "() => string",
+              "optional": false,
+              "summary": "A UUIDv7, each later than the one before.",
+              "default": ""
+            },
+            {
+              "name": "metadata",
+              "type": "(label: string) => FolderMetadataSealed",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "version",
+              "type": "(user: TestFolderApiUser, label: string) => ItemVersion",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "createFolder",
+              "type": "(user: TestFolderApiUser, members?: TestFolderApiUser[], id?: string) => Promise<string>",
+              "optional": false,
+              "summary": "Makes a folder (`metadata(id)`) wrapped to `user` and `members`; throws when refused.",
+              "default": ""
+            },
+            {
+              "name": "addMember",
+              "type": "(by: TestFolderApiUser, folderId: string, member: TestFolderApiUser, permission: FolderPermission, accept?: boolean) => Promise<string>",
+              "optional": false,
+              "summary": "Invites `member` (and accepts, unless told not to); answers its member id.",
+              "default": ""
+            },
+            {
+              "name": "memberId",
+              "type": "(viewer: TestFolderApiUser, folderId: string, member: TestFolderApiUser) => Promise<string>",
+              "optional": false,
+              "summary": "The member id of `member` in a folder, as `viewer` lists it.",
+              "default": ""
+            },
+            {
+              "name": "itemBody",
+              "type": "(user: TestFolderApiUser, folderId: string, generation?: number, label?: string) => { id: string; folderId: string; generation: number; version: ItemVersion }",
+              "optional": false,
+              "summary": "An `item-create` body with a new id.",
+              "default": ""
+            },
+            {
+              "name": "createItem",
+              "type": "(user: TestFolderApiUser, folderId: string, label?: string) => Promise<string>",
+              "optional": false,
+              "summary": "Makes an item under the folder's current generation; throws when refused.",
+              "default": ""
+            },
+            {
+              "name": "close",
+              "type": "() => Promise<void>",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            }
+          ],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "test-folder-database",
+      "summary": "",
+      "exports": [
+        {
+          "name": "createTestFolderDatabase",
+          "kind": "function",
+          "import": "@sharadox/encrypted-folder-web-library/test-folder-database",
+          "signatures": ["createTestFolderDatabase(properties?: { schema?: string }): Promise<TestFolderDatabase>"],
+          "summary": "A Postgres in memory (PGlite) with the folders' tables migrated into `schema` (`calendar` unless told), the\nconnection looking there first, and stand-ins for the account system's `account.account`, `account.access` and\n`account.application_account` (an id each): for this library's tests, and for a product's tests of its folders\nwithout the account system.",
+          "examples": [
+            "const memory = await createTestFolderDatabase({ schema: \"credentials\" });\nconst accountId = await memory.createAccount();\nawait memory.close();"
+          ],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "TestFolderDatabase",
+          "kind": "interface",
+          "import": "@sharadox/encrypted-folder-web-library/test-folder-database/type",
+          "signatures": ["interface TestFolderDatabase extends MemoryDatabase<FolderDatabase>"],
+          "summary": "A migrated folders' database in memory, with stand-ins for the account system's tables.",
+          "examples": [],
+          "members": [
+            {
+              "name": "schema",
+              "type": "string",
+              "optional": false,
+              "summary": "The schema the tables are in.",
+              "default": ""
+            },
+            {
+              "name": "createAccount",
+              "type": "() => Promise<string>",
+              "optional": false,
+              "summary": "Adds a row to the stand-in `account.account`, returning its id.",
+              "default": ""
+            },
+            {
+              "name": "createAccess",
+              "type": "() => Promise<string>",
+              "optional": false,
+              "summary": "Adds a row to the stand-in `account.access`, returning its id.",
+              "default": ""
+            },
+            {
+              "name": "createActor",
+              "type": "() => Promise<string>",
+              "optional": false,
+              "summary": "Adds a row to the stand-in `account.application_account` (whoever acts, for the audit columns).",
+              "default": ""
+            },
+            {
+              "name": "deleteAccount",
+              "type": "(accountId: string) => Promise<void>",
+              "optional": false,
+              "summary": "Deletes a stand-in account (its memberships and the folders it owns go with it).",
+              "default": ""
+            },
+            {
+              "name": "deleteAccess",
+              "type": "(accessId: string) => Promise<void>",
+              "optional": false,
+              "summary": "Deletes a stand-in Access (its memberships go with it).",
+              "default": ""
+            }
+          ],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "trash-empty",
+      "summary": "",
+      "exports": [
+        {
+          "name": "TRASH_DAYS",
+          "kind": "constant",
+          "import": "@sharadox/encrypted-folder-web-library/trash-empty",
+          "signatures": ["TRASH_DAYS: 30"],
+          "summary": "How many days an item stays in the trash.",
+          "examples": ["`Deleted items are kept ${TRASH_DAYS} days.`;"],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "emptyTrash",
+          "kind": "function",
+          "import": "@sharadox/encrypted-folder-web-library/trash-empty",
+          "signatures": [
+            "emptyTrash(database: Kysely<FolderDatabase>, properties?: { now?: number }): Promise<number>"
+          ],
+          "summary": "Deletes, with their versions, the items in the trash for `TRASH_DAYS` days or more (counted from `now`); answers\nhow many. Run it from a daily job of the product.",
+          "examples": ["const deleted = await emptyTrash(database);"],
+          "members": [],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "uuid-version-7-check",
+      "summary": "",
+      "exports": [
+        {
+          "name": "isUuidVersion7",
+          "kind": "function",
+          "import": "@sharadox/encrypted-folder-web-library/uuid-version-7-check",
+          "signatures": ["isUuidVersion7(value: unknown): value is string"],
+          "summary": "Whether a value is a UUIDv7 written the way the folder API's clients write them (lowercase, with hyphens): folder\nand item ids are made in the client, as the associated data of their ciphertext needs them first, so the server\nchecks them before it stores anything.",
+          "examples": [
+            "isUuidVersion7(\"0190a1b2-0000-7000-8000-00000000dead\"); // true\nisUuidVersion7(\"missing\"); // false"
+          ],
+          "members": [],
+          "deprecated": null
+        }
+      ]
+    }
+  ]
+}
